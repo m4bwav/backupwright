@@ -58,6 +58,17 @@ def main():
     os.utime(p, (m, m))                                         # bit rot keeps size and mtime
     o = bw("verify", "--db", str(st / "target.sqlite"))
     assert "CORRUPT?\tSame/ok.txt" in o, o
+    # a live process holding the lock blocks a second apply; a dead pid is taken over
+    plans = sorted(st.glob("plan-*.tsv"))
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        (st / "bw.lock").write_text(f"{holder.pid} test\n")
+        o = bw("apply", "--plan", str(plans[-1]))
+        assert "another bw.py" in o, o
+    finally:
+        holder.kill(); holder.wait()
+    o = bw("apply", "--plan", str(plans[-1]))
+    assert "another bw.py" not in o, o
     print("ok")
 
 
