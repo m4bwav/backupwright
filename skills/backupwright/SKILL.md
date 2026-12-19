@@ -1,0 +1,58 @@
+---
+name: backupwright
+description: Keep a cold mirror drive (a backup disk powered on only for backups, a "poor man's RAID") in step with a source tree on Windows, without cloud and without storing anything twice. bw.py catalogs both drives, plans copies plus same-drive moves so the backup follows the source layout, applies them journaled, undoes moves, and scrubs for bit rot. Use on 'back up my drive', 'sync the backup drive', 'what isn't backed up', 'reorganize the backup drive', 'find duplicates on the backup', 'check the backup for corruption', 'schedule the backup', 'refresh backupwright'. Not for cloud backup or for shelving new downloads (media-organizer).
+---
+
+# backupwright
+
+One source tree, one cold mirror drive, no cloud. Everything mechanical lives in
+`scripts/bw.py` (stdlib Python 3.10+), so the routine run needs no LLM. The agent's
+job is the judgment the script cannot make: the folder map, which target areas
+are better organized than the source, and what to do with target-only files.
+
+## Files
+
+- Engine: `scripts/bw.py` (`python bw.py -h`).
+- Config and state: a private folder outside this repo (the sidecar). Config
+  example: `references/config.example.json`. State holds `source.sqlite`,
+  `target.sqlite`, `plan-*.tsv`, `journal-*.tsv`.
+- Research and design reasons: `RESEARCH.md` at the repo root.
+
+## Rules the engine keeps
+
+- Drives are found by volume label or serial, never by letter. Not mounted means exit 0, nothing done.
+- Never deletes. Never overwrites a file that differs. Copies land as `*.bwpart`, then rename after the size checks out.
+- A file already on the target at another path is **moved** there (same-volume rename), not copied again.
+- Areas listed in `keep_target` keep their target layout: a match there counts as backed up (`KEEP`).
+- Every action is journaled before the next; `bw.py undo --journal J` reverses moves.
+- Source deletions are not carried to the target. Target-only files are listed as `EXTRA` for review.
+
+## Workflow
+
+1. `bw.py drives` to confirm labels and serials. Put the serials in the config.
+2. Index both: `bw.py index --root <src> --db state/source.sqlite`, same for the target.
+   Incremental after the first run.
+3. Study both layouts: `bw.py stats --db ... --depth 2`. Write the `map`: source
+   prefix → target prefix, longest prefix wins, `null` target means "do not back up".
+   The source layout wins by default; put target areas that are better organized in
+   `keep_target` and say why in the config's `notes`.
+4. `bw.py plan --config C`. Read the summary; spot-check `MOVE` and `CHANGED` rows.
+   `CHANGED` (same path, different size) is never overwritten: decide per file.
+5. `bw.py apply --plan P --do move` first (fast renames), then `--do copy`
+   (hours; run in the background). `--limit-gb` caps one session.
+6. `bw.py verify --db state/target.sqlite --sample N` on each power-on: re-hashes the
+   least recently checked files. A `CORRUPT?` line means restore that file from the other drive.
+7. Unattended: `bw.py run --config C` does index, plan, apply (`auto_do`, default
+   copies only), verify sample. Schedule it with `scripts/install-task.ps1`.
+
+## Organizing
+
+The target should end up with one copy of each file, in the source's shelf layout
+(for media libraries, the media-organizer conventions). Reorganizing the source
+itself is the media-organizer's job; this skill only makes the mirror follow it.
+Duplicates inside the target show up as `EXTRA` rows whose size and hash match a
+claimed file: report them, never delete them unasked.
+
+## Maintenance
+
+Evergreen unit: research cadence and sources in `RESEARCH.md`, lessons in `LEARNINGS.md`.

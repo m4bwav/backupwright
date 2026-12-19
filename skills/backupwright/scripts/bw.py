@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""backupwright engine: keep a cold mirror drive in step with a source tree.
+
+Stdlib only. Subcommands:
+  drives                     list mounted volumes with label and serial
+  index   --root R --db C    catalog a tree (incremental: unchanged files keep their hashes)
+  stats   --db C [--depth N] sizes and counts per folder
+  plan    --config F         compare source and target catalogs through the folder map
+  apply   --plan P [--do copy,move] [--limit-gb N]   carry out a plan, journaled
+  undo    --journal J        reverse the moves of an apply run (copies are left in place)
+  verify  --db C [--sample N] re-hash files and report silent corruption
+  run     --config F         unattended: find drives by label, index, plan, apply, report
+
+Rules the engine keeps: never deletes, never overwrites a different file, copies
+land under a temporary name and are renamed only after the size checks out,
+every action is written to a journal first.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import fnmatch
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+CHUNK = 1 << 20  # 1 MiB
+TMP_SUFFIX = ".bwpart"
+
+
+def out(msg: str) -> None:
+    sys.stdout.write(msg + "\n")
+    sys.stdout.flush()
+
+
+def long(p: str) -> str:
+    """Windows extended-length path so 260+ character paths work."""
+    if os.name != "nt" or p.startswith("\\\\?\\"):
+        return p
+    p = os.path.abspath(p)
+    return "\\\\?\\" + p
+
+
+# ---------------------------------------------------------------- volumes
+
+def volumes() -> list[dict]:
+    res = []
+    if os.name != "nt":
+        return res
+    k32 = ctypes.windll.kernel32
+    mask = k32.GetLogicalDrives()
+    for i in range(26):
+        if not mask & (1 << i):
+            continue
+        root = f"{chr(65 + i)}:\\"
+        name = ctypes.create_unicode_buffer(261)
+        fs = ctypes.create_unicode_buffer(261)
+        serial = ctypes.c_uint32()
+        ok = k32.GetVolumeInformationW(ctypes.c_wchar_p(root), name, 261, ctypes.byref(serial), None, None, fs, 261)
+        if ok:
+            free, total = ctypes.c_ulonglong(), ctypes.c_ulonglong()
+            k32.GetDiskFreeSpaceExW(ctypes.c_wchar_p(root), None, ctypes.byref(total), ctypes.byref(free))
+            res.append({"letter": root[:2], "label": name.value, "serial": f"{serial.value:08X}",
+                        "fs": fs.value, "total_gb": total.value // 2**30, "free_gb": free.value // 2**30})
+    return res
+
+
+def find_volume(label: str | None, serial: str | None) -> str | None:
+    for v in volumes():
+        if serial and v["serial"].upper() == serial.upper():
+            return v["letter"]
+        if label and not serial and v["label"].lower() == label.lower():
+            return v["letter"]
+    return None
+
+
+# ---------------------------------------------------------------- catalog
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS files(
+  rel TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, qhash TEXT, fhash TEXT,
+  seen INTEGER, verified INTEGER);
+CREATE INDEX IF NOT EXISTS files_size ON files(size);
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+"""
+
+
+def db_open(path: str) -> sqlite3.Connection:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.executescript(SCHEMA)
+    con.execute("PRAGMA journal_mode=WAL")
+    return con
+
+
+def quick_hash(path: str, size: int) -> str:
+    h = hashlib.blake2b(digest_size=16)
+    h.update(size.to_bytes(8, "little"))
+    with open(long(path), "rb") as f:
+        h.update(f.read(CHUNK))
+        if size > 2 * CHUNK:
+            f.seek(size - CHUNK)
+            h.update(f.read(CHUNK))
+    return h.hexdigest()
+
+
+def full_hash(path: str) -> str:
+    h = hashlib.blake2b(digest_size=20)
+    with open(long(path), "rb") as f:
+        while b := f.read(8 * CHUNK):
+            h.update(b)
+    return h.hexdigest()
+
+
+def walk(root: str, excludes: list[str]):
+    stack = [""]
+    while stack:
+        rel = stack.pop()
+        full = os.path.join(root, rel) if rel else root
+        try:
+            it = os.scandir(long(full))
+        except OSError as e:
+            out(f"  skip {full}: {e.strerror}")
+            continue
+        with it:
+            for e in it:
+                r = f"{rel}/{e.name}" if rel else e.name
+                if any(fnmatch.fnmatch(r, x) or fnmatch.fnmatch(e.name, x) for x in excludes):
+                    continue
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(r)
+                    elif e.is_file(follow_symlinks=False):
+                        st = e.stat(follow_symlinks=False)
+                        yield r, st.st_size, st.st_mtime_ns // 1_000_000_000
+                except OSError:
+                    continue
+
+
+DEFAULT_EXCLUDES = ["$RECYCLE.BIN", "System Volume Information", "*" + TMP_SUFFIX, ".backupwright",
+                    "Thumbs.db", "desktop.ini"]
+
+
+def cmd_index(a) -> int:
+    con = db_open(a.db)
+    stamp = int(time.time())
+    con.execute("INSERT OR REPLACE INTO meta VALUES('root',?)", (a.root,))
+    n = changed = 0
+    total = 0
+    t0 = time.time()
+    cur = con.cursor()
+    for rel, size, mtime in walk(a.root, DEFAULT_EXCLUDES + (a.exclude or [])):
+        n += 1
+        total += size
+        row = cur.execute("SELECT size,mtime FROM files WHERE rel=?", (rel,)).fetchone()
+        if row and row[0] == size and row[1] == mtime:
+            cur.execute("UPDATE files SET seen=? WHERE rel=?", (stamp, rel))
+        else:
+            changed += 1
+            cur.execute("INSERT OR REPLACE INTO files(rel,size,mtime,qhash,fhash,seen,verified) VALUES(?,?,?,?,?,?,NULL)",
+                        (rel, size, mtime, None, None, stamp))
+        if n % 20000 == 0:
+            con.commit()
+            out(f"  {n:,} files, {total / 2**40:.2f} TiB, {time.time() - t0:.0f}s")
+    gone = cur.execute("SELECT COUNT(*) FROM files WHERE seen<>?", (stamp,)).fetchone()[0]
+    cur.execute("DELETE FROM files WHERE seen<>?", (stamp,))
+    con.execute("INSERT OR REPLACE INTO meta VALUES('indexed',?)", (datetime.now().isoformat(timespec="seconds"),))
+    con.commit()
+    out(f"indexed {a.root}: {n:,} files, {total / 2**40:.2f} TiB, {changed:,} new/changed, {gone:,} gone")
+    return 0
+
+
+def cmd_stats(a) -> int:
+    con = db_open(a.db)
+    agg: dict[str, list[int]] = {}
+    for rel, size in con.execute("SELECT rel,size FROM files"):
+        key = "/".join(rel.split("/")[: a.depth]) if "/" in rel else "(root files)"
+        v = agg.setdefault(key, [0, 0])
+        v[0] += 1
+        v[1] += size
+    for k, (c, s) in sorted(agg.items(), key=lambda x: -x[1][1])[: a.top]:
+        out(f"{s / 2**30:10.1f} GiB {c:9,}  {k}")
+    return 0
+
+
+# ---------------------------------------------------------------- plan
+
+def load_config(path: str) -> dict:
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    cfg.setdefault("map", [])
+    cfg.setdefault("keep_target", [])
+    cfg.setdefault("exclude", [])
+    cfg.setdefault("state_dir", str(Path(path).parent / "state"))
+    return cfg
+
+
+def map_path(rel: str, rules: list[list[str]]) -> str | None:
+    """Longest source prefix wins. A rule with target null means 'do not back up'."""
+    best = None
+    for src, dst in rules:
+        if src == "" or rel == src or rel.startswith(src + "/"):
+            if best is None or len(src) > len(best[0]):
+                best = (src, dst)
+    if best is None:
+        return None
+    src, dst = best
+    if dst is None:
+        return None
+    tail = rel[len(src):].lstrip("/") if src else rel
+    return f"{dst}/{tail}".strip("/") if dst else tail
+
+
+def under(rel: str, prefixes: list[str]) -> bool:
+    return any(rel == p or rel.startswith(p + "/") for p in prefixes)
+
+
+def ensure_qhash(con, root: str, rels: list[str]) -> dict[str, str]:
+    res = {}
+    for rel in rels:
+        row = con.execute("SELECT size,qhash FROM files WHERE rel=?", (rel,)).fetchone()
+        if not row:
+            continue
+        if row[1]:
+            res[rel] = row[1]
+            continue
+        try:
+            q = quick_hash(os.path.join(root, rel), row[0])
+        except OSError:
+            continue
+        con.execute("UPDATE files SET qhash=? WHERE rel=?", (q, rel))
+        res[rel] = q
+    con.commit()
+    return res
+
+
+def cmd_plan(a, cfg=None) -> str:
+    cfg = cfg or load_config(a.config)
+    sdir = Path(cfg["state_dir"])
+    src_root, dst_root = cfg["_src_root"], cfg["_dst_root"]
+    scon, tcon = db_open(str(sdir / "source.sqlite")), db_open(str(sdir / "target.sqlite"))
+    tfiles = {rel: (size, mtime) for rel, size, mtime in tcon.execute("SELECT rel,size,mtime FROM files")}
+    by_size: dict[int, list[str]] = {}
+    by_name: dict[tuple[str, int], list[str]] = {}
+    for rel, (size, _) in tfiles.items():
+        by_size.setdefault(size, []).append(rel)
+        by_name.setdefault((rel.rsplit("/", 1)[-1].lower(), size), []).append(rel)
+    claimed: set[str] = set()
+    rows: list[tuple] = []
+    pending_match: list[tuple] = []
+    excl = cfg["exclude"]
+    for rel, size, mtime in scon.execute("SELECT rel,size,mtime FROM files ORDER BY rel"):
+        if under(rel, excl):
+            continue
+        dst = map_path(rel, cfg["map"])
+        if dst is None:
+            rows.append(("UNMAPPED", rel, "", size, ""))
+            continue
+        t = tfiles.get(dst)
+        if t is None:  # case-insensitive filesystem: try a case-folded hit
+            alt = next((r for r in by_name.get((dst.rsplit("/", 1)[-1].lower(), size), []) if r.lower() == dst.lower()), None)
+            if alt:
+                dst, t = alt, tfiles[alt]
+        if t is not None:
+            claimed.add(dst)
+            if t[0] == size:
+                rows.append(("OK", rel, dst, size, ""))
+            else:
+                rows.append(("CHANGED", rel, dst, size, f"target size {t[1]}"))
+            continue
+        pending_match.append((rel, dst, size))
+    # second pass: find files that already exist elsewhere on the target
+    for rel, dst, size in pending_match:
+        cands = [c for c in by_name.get((rel.rsplit("/", 1)[-1].lower(), size), []) if c not in claimed]
+        if not cands and size >= cfg.get("min_match_bytes", 64 * 1024):
+            cands = [c for c in by_size.get(size, []) if c not in claimed]
+        hit = None
+        if cands:
+            sq = ensure_qhash(scon, src_root, [rel]).get(rel)
+            if sq:
+                tq = ensure_qhash(tcon, dst_root, cands[:8])
+                hit = next((c for c in cands[:8] if tq.get(c) == sq), None)
+        if hit:
+            claimed.add(hit)
+            if under(hit, cfg["keep_target"]):
+                rows.append(("KEEP", rel, hit, size, "target layout kept"))
+            else:
+                rows.append(("MOVE", rel, hit, size, dst))
+        else:
+            rows.append(("COPY", rel, dst, size, ""))
+    extra = [(r, s) for r, (s, _) in tfiles.items() if r not in claimed]
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    plan = sdir / f"plan-{stamp}.tsv"
+    with open(plan, "w", encoding="utf-8") as f:
+        f.write(f"#src\t{src_root}\n#dst\t{dst_root}\n")
+        for r in rows:
+            f.write("\t".join(map(str, r)) + "\n")
+        for r, s in extra:
+            f.write(f"EXTRA\t\t{r}\t{s}\t\n")
+    summary: dict[str, list[int]] = {}
+    for r in rows:
+        v = summary.setdefault(r[0], [0, 0]); v[0] += 1; v[1] += r[3]
+    v = summary.setdefault("EXTRA", [0, 0])
+    for _, s in extra:
+        v[0] += 1; v[1] += s
+    lines = [f"plan {plan}"] + [f"  {k:9} {c:9,} files {b / 2**30:10.1f} GiB" for k, (c, b) in sorted(summary.items())]
+    out("\n".join(lines))
+    (sdir / "last-plan.txt").write_text(str(plan), encoding="utf-8")
+    return str(plan)
+
+
+# ---------------------------------------------------------------- apply
+
+def copy_one(src: str, dst: str) -> None:
+    os.makedirs(long(os.path.dirname(dst)), exist_ok=True)
+    tmp = dst + TMP_SUFFIX
+    shutil.copyfile(long(src), long(tmp))
+    shutil.copystat(long(src), long(tmp))
+    if os.path.getsize(long(tmp)) != os.path.getsize(long(src)):
+        os.remove(long(tmp))
+        raise OSError("size mismatch after copy")
+    os.rename(long(tmp), long(dst))
+
+
+def cmd_apply(a, plan_path=None) -> int:
+    plan_path = plan_path or a.plan
+    do = set((a.do or "copy,move").split(","))
+    limit = (a.limit_gb or 0) * 2**30
+    src_root = dst_root = None
+    sdir = Path(plan_path).parent
+    journal = sdir / ("journal-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".tsv")
+    done = {"COPY": [0, 0], "MOVE": [0, 0], "FAIL": [0, 0]}
+    moved = 0
+    with open(plan_path, encoding="utf-8") as f, open(journal, "w", encoding="utf-8") as j:
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            if p[0] == "#src":
+                src_root = p[1]; continue
+            if p[0] == "#dst":
+                dst_root = p[1]; j.write(f"#dst\t{dst_root}\n"); continue
+            act = p[0]
+            if act == "COPY" and "copy" in do:
+                if limit and moved >= limit:
+                    continue
+                s, d, size = os.path.join(src_root, p[1]), os.path.join(dst_root, p[2]), int(p[3])
+                if os.path.exists(long(d)):
+                    j.write(f"SKIPEXISTS\t{p[1]}\t{p[2]}\n"); continue
+                try:
+                    copy_one(s, d)
+                    j.write(f"COPY\t{p[1]}\t{p[2]}\n"); done["COPY"][0] += 1; done["COPY"][1] += size; moved += size
+                except OSError as e:
+                    j.write(f"FAIL\t{p[1]}\t{p[2]}\t{e}\n"); done["FAIL"][0] += 1
+            elif act == "MOVE" and "move" in do:
+                old, new = os.path.join(dst_root, p[2]), os.path.join(dst_root, p[4])
+                if os.path.exists(long(new)) or not os.path.exists(long(old)):
+                    j.write(f"SKIPMOVE\t{p[2]}\t{p[4]}\n"); continue
+                try:
+                    os.makedirs(long(os.path.dirname(new)), exist_ok=True)
+                    os.rename(long(old), long(new))
+                    j.write(f"MOVE\t{p[2]}\t{p[4]}\n"); done["MOVE"][0] += 1; done["MOVE"][1] += int(p[3])
+                except OSError as e:
+                    j.write(f"FAIL\t{p[2]}\t{p[4]}\t{e}\n"); done["FAIL"][0] += 1
+            j.flush()
+            n = done["COPY"][0] + done["MOVE"][0]
+            if n and n % 500 == 0:
+                out(f"  {done['COPY'][0]:,} copied ({done['COPY'][1] / 2**30:.1f} GiB), {done['MOVE'][0]:,} moved")
+    out(f"journal {journal}")
+    for k, (c, b) in done.items():
+        out(f"  {k:5} {c:9,} {b / 2**30:10.1f} GiB")
+    return 1 if done["FAIL"][0] else 0
+
+
+def cmd_undo(a) -> int:
+    lines = Path(a.journal).read_text(encoding="utf-8").splitlines()
+    root = next((l.split("\t")[1] for l in lines if l.startswith("#dst\t")), None)
+    n = 0
+    for line in reversed(lines):
+        p = line.split("\t")
+        if p[0] != "MOVE":
+            continue
+        cur, back = os.path.join(root, p[2]), os.path.join(root, p[1])
+        if os.path.exists(long(cur)) and not os.path.exists(long(back)):
+            os.makedirs(long(os.path.dirname(back)), exist_ok=True)
+            os.rename(long(cur), long(back))
+            n += 1
+    out(f"undid {n} moves; copies stay (they only add files)")
+    return 0
+
+
+# ---------------------------------------------------------------- verify
+
+def cmd_verify(a) -> int:
+    con = db_open(a.db)
+    root = con.execute("SELECT v FROM meta WHERE k='root'").fetchone()[0]
+    rows = con.execute("SELECT rel,size,fhash FROM files ORDER BY COALESCE(verified,0) LIMIT ?", (a.sample,)).fetchall()
+    bad = 0
+    for rel, size, fh in rows:
+        try:
+            h = full_hash(os.path.join(root, rel))
+        except OSError as e:
+            out(f"UNREADABLE\t{rel}\t{e}"); bad += 1; continue
+        if fh and fh != h:
+            out(f"CORRUPT?\t{rel}\t(stored {fh[:12]} now {h[:12]}; check the other copy)"); bad += 1
+        con.execute("UPDATE files SET fhash=?, verified=? WHERE rel=?", (h, int(time.time()), rel))
+    con.commit()
+    out(f"verified {len(rows):,} files, {bad} problems")
+    return 1 if bad else 0
+
+
+# ---------------------------------------------------------------- run
+
+def resolve_roots(cfg: dict) -> bool:
+    s, t = cfg["source"], cfg["target"]
+    if s.get("root") and t.get("root"):  # explicit folders (tests, non-volume use)
+        cfg["_src_root"], cfg["_dst_root"] = s["root"], t["root"]
+        return os.path.isdir(s["root"]) and os.path.isdir(t["root"])
+    sl = find_volume(s.get("label"), s.get("serial")) if not s.get("letter") else s["letter"]
+    tl = find_volume(t.get("label"), t.get("serial"))
+    if not sl or not tl:
+        out(f"drive not mounted (source {sl}, target {tl}); nothing to do")
+        return False
+    cfg["_src_root"] = os.path.join(sl + "\\", s.get("path", ""))
+    cfg["_dst_root"] = os.path.join(tl + "\\", t.get("path", ""))
+    return True
+
+
+def cmd_run(a) -> int:
+    cfg = load_config(a.config)
+    if not resolve_roots(cfg):
+        return 0
+    sdir = Path(cfg["state_dir"])
+    ns = argparse.Namespace
+    cmd_index(ns(root=cfg["_src_root"], db=str(sdir / "source.sqlite"), exclude=cfg.get("index_exclude", [])))
+    cmd_index(ns(root=cfg["_dst_root"], db=str(sdir / "target.sqlite"), exclude=cfg.get("target_exclude", [])))
+    plan = cmd_plan(a, cfg)
+    if a.dry:
+        return 0
+    rc = cmd_apply(ns(do=a.do or cfg.get("auto_do", "copy"), limit_gb=a.limit_gb), plan)
+    if cfg.get("verify_sample"):
+        cmd_verify(ns(db=str(sdir / "target.sqlite"), sample=cfg["verify_sample"]))
+    return rc
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="bw.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("drives")
+    p = sp.add_parser("index"); p.add_argument("--root", required=True); p.add_argument("--db", required=True); p.add_argument("--exclude", action="append")
+    p = sp.add_parser("stats"); p.add_argument("--db", required=True); p.add_argument("--depth", type=int, default=2); p.add_argument("--top", type=int, default=60)
+    p = sp.add_parser("plan"); p.add_argument("--config", required=True)
+    p = sp.add_parser("apply"); p.add_argument("--plan", required=True); p.add_argument("--do"); p.add_argument("--limit-gb", type=float)
+    p = sp.add_parser("undo"); p.add_argument("--journal", required=True)
+    p = sp.add_parser("verify"); p.add_argument("--db", required=True); p.add_argument("--sample", type=int, default=2000)
+    p = sp.add_parser("run"); p.add_argument("--config", required=True); p.add_argument("--dry", action="store_true")
+    p.add_argument("--do"); p.add_argument("--limit-gb", type=float)
+    a = ap.parse_args(argv)
+    if a.cmd == "drives":
+        for v in volumes():
+            out(f"{v['letter']}  {v['label']:<20} {v['serial']}  {v['fs']:<6} {v['free_gb']:>6}/{v['total_gb']} GiB free")
+        return 0
+    if a.cmd == "plan":
+        cfg = load_config(a.config)
+        if not resolve_roots(cfg):
+            return 2
+        cmd_plan(a, cfg)
+        return 0
+    return {"index": cmd_index, "stats": cmd_stats, "apply": cmd_apply, "undo": cmd_undo,
+            "verify": cmd_verify, "run": cmd_run}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

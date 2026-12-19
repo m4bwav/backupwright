@@ -1,0 +1,5 @@
+{
+  "name": "backupwright",
+  "owner": {"name": "Mark Rogers"},
+  "plugins": [{"name": "backupwright", "source": "./", "description": "Cold mirror drive backup, reorganize and scrub with no cloud."}]
+}

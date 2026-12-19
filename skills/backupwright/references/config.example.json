@@ -1,0 +1,12 @@
+{
+  "source": {"label": "SourceLabel", "serial": null, "path": "Library"},
+  "target": {"label": "BackupLabel", "serial": null, "path": ""},
+  "state_dir": "C:/backup-config/state",
+  "exclude": ["Downloads/temp", "Downloads/torrents"],
+  "keep_target": ["Books/Kindle (author sorted)"],
+  "target_exclude": ["WindowsImageBackup"],
+  "map": [["", ""], ["Downloads/Audio Books", "Audio Books"], ["Downloads/Scratch", null]],
+  "auto_do": "copy",
+  "verify_sample": 2000,
+  "notes": "map: source prefix -> target prefix, longest wins, null = not backed up. keep_target: target areas whose layout wins."
+}
