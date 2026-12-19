@@ -9,6 +9,7 @@ Stdlib only. Subcommands:
   apply   --plan P [--do copy,move] [--limit-gb N]   carry out a plan, journaled
   undo    --journal J        reverse the moves of an apply run (copies are left in place)
   verify  --db C [--sample N] re-hash files and report silent corruption
+  dupes   --plan P [--min-mb N] EXTRA target files that duplicate another target file (read-only)
   run     --config F         unattended: find drives by label, index, plan, apply, report
 
 Rules the engine keeps: never deletes, never overwrites a different file, copies
@@ -493,6 +494,46 @@ def cmd_run(a) -> int:
         cmd_verify(ns(db=str(sdir / "target.sqlite"), sample=cfg["verify_sample"]))
     return rc
 
+def cmd_dupes(a) -> int:
+    """Report EXTRA target files whose content also lives elsewhere on the target. Read-only."""
+    plan = Path(a.plan)
+    dst_root, extra = None, []
+    with open(plan, encoding="utf-8") as f:
+        for line in f:
+            c = line.rstrip("\n").split("\t")
+            if c[0] == "#dst":
+                dst_root = c[1]
+            elif c[0] == "EXTRA" and len(c) > 3 and int(c[3]) >= a.min_mb * 2**20:
+                extra.append((c[2], int(c[3])))
+    if not dst_root or not os.path.isdir(dst_root):
+        out(f"target root {dst_root} is not mounted"); return 2
+    con = db_open(str(plan.parent / "target.sqlite"))
+    by_size: dict[int, list[str]] = {}
+    for rel, size in con.execute("SELECT rel,size FROM files WHERE size>=?", (int(a.min_mb * 2**20),)):
+        by_size.setdefault(size, []).append(rel)
+    rows, done = [], 0
+    for rel, size in sorted(extra, key=lambda x: -x[1]):
+        others = [r for r in by_size.get(size, []) if r != rel]
+        if not others:
+            continue
+        q = ensure_qhash(con, dst_root, [rel] + others[:8])
+        twin = next((o for o in others[:8] if q.get(rel) and q.get(o) == q.get(rel)), None)
+        done += 1
+        if done % 200 == 0:
+            con.commit(); out(f"  checked {done:,} candidates")
+        if twin:
+            rows.append((rel, size, twin))
+    con.commit()
+    rep = plan.parent / f"dupes-{datetime.now().strftime('%Y%m%d-%H%M%S')}.tsv"
+    with open(rep, "w", encoding="utf-8") as f:
+        f.write("extra\tbytes\tsame_content_as\n")
+        for r in rows:
+            f.write("\t".join(map(str, r)) + "\n")
+    tot = sum(r[1] for r in rows)
+    out(f"dupes {rep}\n  {len(rows):,} EXTRA files ({tot / 2**30:.1f} GiB) duplicate another target file "
+        f"(quick hash: size + first and last 1 MiB); nothing was deleted")
+    return 0
+
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="bw.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -504,6 +545,7 @@ def main(argv=None) -> int:
     p = sp.add_parser("apply"); p.add_argument("--plan", required=True); p.add_argument("--do"); p.add_argument("--limit-gb", type=float)
     p = sp.add_parser("undo"); p.add_argument("--journal", required=True)
     p = sp.add_parser("verify"); p.add_argument("--db", required=True); p.add_argument("--sample", type=int, default=2000)
+    p = sp.add_parser("dupes"); p.add_argument("--plan", required=True); p.add_argument("--min-mb", type=float, default=1)
     p = sp.add_parser("run"); p.add_argument("--config", required=True); p.add_argument("--dry", action="store_true")
     p.add_argument("--do"); p.add_argument("--limit-gb", type=float)
     a = ap.parse_args(argv)
@@ -518,7 +560,7 @@ def main(argv=None) -> int:
         cmd_plan(a, cfg)
         return 0
     return {"index": cmd_index, "stats": cmd_stats, "apply": cmd_apply, "undo": cmd_undo,
-            "verify": cmd_verify, "run": cmd_run}[a.cmd](a)
+            "verify": cmd_verify, "run": cmd_run, "dupes": cmd_dupes}[a.cmd](a)
 
 
 if __name__ == "__main__":

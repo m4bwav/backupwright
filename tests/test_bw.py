@@ -33,6 +33,7 @@ def main():
     w(dst / "Same/ok.txt", b"same")
     w(dst / "Better/x.bin", (src / "Kept/x.bin").read_bytes())
     w(dst / "Mine/only.txt", b"target only")                            # EXTRA
+    w(dst / "Mine/twin.bin", (src / "Kept/x.bin").read_bytes())         # EXTRA duplicating Better/x.bin
     cfg = {"source": {"root": str(src)}, "target": {"root": str(dst)}, "state_dir": str(st),
            "exclude": ["Skip"], "keep_target": ["Better"], "map": [["", ""]]}
     cp = t / "c.json"
@@ -47,6 +48,10 @@ def main():
     plan = Path((st / "last-plan.txt").read_text()).read_text()
     for tag in ("MOVE\t", "COPY\t", "OK\t", "KEEP\t", "EXTRA\t"):
         assert tag in plan, tag
+    o = bw("dupes", "--plan", (st / "last-plan.txt").read_text(), "--min-mb", "0.1")
+    rep = Path(o.split()[1]).read_text()
+    assert "Mine/twin.bin" in rep and "Mine/only.txt" not in rep, rep
+    assert (dst / "Mine/twin.bin").exists(), "dupes never deletes"
     j = sorted(st.glob("journal-*.tsv"))[-1]
     bw("undo", "--journal", str(j))
     assert (dst / "Old Place/book.m4b").exists(), "undo restores moves"
