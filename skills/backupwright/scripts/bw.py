@@ -333,8 +333,47 @@ def copy_one(src: str, dst: str) -> None:
     os.rename(long(tmp), long(dst))
 
 
+def pid_alive(pid: int) -> bool:
+    """True if a process with this id is running. Never signals it (os.kill would end it on Windows)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def take_lock(sdir: Path) -> bool:
+    """One bw.py run or apply per state folder. A lock whose process is gone is taken over."""
+    sdir.mkdir(parents=True, exist_ok=True)
+    lock = sdir / "bw.lock"
+    try:
+        held = int(lock.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        held = 0
+    if held and held != os.getpid() and pid_alive(held):
+        out(f"another bw.py (pid {held}) is working on {sdir}; nothing to do")
+        return False
+    lock.write_text(f"{os.getpid()} {datetime.now().isoformat(timespec='seconds')}\n")
+    return True
+
+
 def cmd_apply(a, plan_path=None) -> int:
     plan_path = plan_path or a.plan
+    if not take_lock(Path(plan_path).parent):
+        return 0
     do = set((a.do or "copy,move").split(","))
     limit = (a.limit_gb or 0) * 2**30
     src_root = dst_root = None
@@ -441,6 +480,8 @@ def cmd_run(a) -> int:
     if not resolve_roots(cfg):
         return 0
     sdir = Path(cfg["state_dir"])
+    if not take_lock(sdir):
+        return 0
     ns = argparse.Namespace
     cmd_index(ns(root=cfg["_src_root"], db=str(sdir / "source.sqlite"), exclude=cfg.get("index_exclude", [])))
     cmd_index(ns(root=cfg["_dst_root"], db=str(sdir / "target.sqlite"), exclude=cfg.get("target_exclude", [])))
