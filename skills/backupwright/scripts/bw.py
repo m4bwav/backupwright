@@ -236,7 +236,6 @@ def ensure_qhash(con, root: str, rels: list[str]) -> dict[str, str]:
             continue
         con.execute("UPDATE files SET qhash=? WHERE rel=?", (q, rel))
         res[rel] = q
-    con.commit()
     return res
 
 
@@ -276,12 +275,17 @@ def cmd_plan(a, cfg=None) -> str:
             continue
         pending_match.append((rel, dst, size))
     # second pass: find files that already exist elsewhere on the target
+    hashed = 0
     for rel, dst, size in pending_match:
-        cands = [c for c in by_name.get((rel.rsplit("/", 1)[-1].lower(), size), []) if c not in claimed]
-        if not cands and size >= cfg.get("min_match_bytes", 64 * 1024):
-            cands = [c for c in by_size.get(size, []) if c not in claimed]
         hit = None
+        named = [c for c in by_name.get((rel.rsplit("/", 1)[-1].lower(), size), []) if c not in claimed]
+        if named:  # same name and size: trusted; verify scrubs content later
+            hit = named[0]
+        cands = [] if hit else [c for c in by_size.get(size, []) if c not in claimed] if size >= cfg.get("min_match_bytes", 1 << 20) else []
         if cands:
+            hashed += 1
+            if hashed % 200 == 0:
+                scon.commit(); tcon.commit(); out(f"  hashed {hashed:,} size-only candidates")
             sq = ensure_qhash(scon, src_root, [rel]).get(rel)
             if sq:
                 tq = ensure_qhash(tcon, dst_root, cands[:8])
@@ -294,7 +298,8 @@ def cmd_plan(a, cfg=None) -> str:
                 rows.append(("MOVE", rel, hit, size, dst))
         else:
             rows.append(("COPY", rel, dst, size, ""))
-    extra = [(r, s) for r, (s, _) in tfiles.items() if r not in claimed]
+    scon.commit(); tcon.commit()
+    extra = [(r, s) for r, (s, _) in tfiles.items() if r not in claimed and not under(r, cfg.get("target_exclude", []))]
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     plan = sdir / f"plan-{stamp}.tsv"
     with open(plan, "w", encoding="utf-8") as f:
@@ -336,7 +341,7 @@ def cmd_apply(a, plan_path=None) -> int:
     sdir = Path(plan_path).parent
     journal = sdir / ("journal-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".tsv")
     done = {"COPY": [0, 0], "MOVE": [0, 0], "FAIL": [0, 0]}
-    moved = 0
+    moved = last_n = 0
     with open(plan_path, encoding="utf-8") as f, open(journal, "w", encoding="utf-8") as j:
         for line in f:
             p = line.rstrip("\n").split("\t")
@@ -368,7 +373,8 @@ def cmd_apply(a, plan_path=None) -> int:
                     j.write(f"FAIL\t{p[2]}\t{p[4]}\t{e}\n"); done["FAIL"][0] += 1
             j.flush()
             n = done["COPY"][0] + done["MOVE"][0]
-            if n and n % 500 == 0:
+            if n and n % 500 == 0 and n != last_n:
+                last_n = n
                 out(f"  {done['COPY'][0]:,} copied ({done['COPY'][1] / 2**30:.1f} GiB), {done['MOVE'][0]:,} moved")
     out(f"journal {journal}")
     for k, (c, b) in done.items():
