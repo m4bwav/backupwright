@@ -42,7 +42,7 @@ are better organized than the source, and what to do with target-only files.
    (hours; run in the background). `--limit-gb` caps one session.
 6. `bw.py verify --db state/target.sqlite --sample N` on each power-on: re-hashes the
    least recently checked files. A `CORRUPT?` line means restore that file from the other drive.
-7. Unattended: `bw.py run --config C` does index, plan, apply (`auto_do`, default
+7. Unattended: `bw.py run --config C` prints disk health (`bw.py health`), then does index, plan, apply (`auto_do`, default
    copies only), verify sample. Schedule it with `scripts/install-task.ps1`.
 8. Space on the target: `bw.py dupes --plan P [--min-mb N]` lists EXTRA files whose
    content (size + quick hash) also lives elsewhere on the target. Read-only; the

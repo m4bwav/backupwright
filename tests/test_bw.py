@@ -82,6 +82,8 @@ def main():
         holder.kill(); holder.wait()
     o = bw("apply", "--plan", str(plans[-1]))
     assert "another bw.py" not in o, o
+    o = bw("health")
+    assert "Healthy" in o or "not available" in o or "WARN" in o, o
     print("ok")
 
 

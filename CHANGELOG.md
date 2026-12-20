@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.1.4 - 2026-12-20
+- bw.py health: Windows health flag per physical disk (no admin needed); `run` prints it before every mirror pass.
+
 ## 0.1.3 - 2026-12-20
 - bw.py extract: copy EXTRA (target-only) files out to a folder so content that lives only on the backup gets a second copy; skips one of each duplicate pair from a dupes report; copies only, journaled, own --state lock.
 

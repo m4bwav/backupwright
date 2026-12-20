@@ -3,6 +3,7 @@
 
 Stdlib only. Subcommands:
   drives                     list mounted volumes with label and serial
+  health                     Windows health flag per physical disk (also printed by run)
   index   --root R --db C    catalog a tree (incremental: unchanged files keep their hashes)
   stats   --db C [--depth N] sizes and counts per folder
   plan    --config F         compare source and target catalogs through the folder map
@@ -477,10 +478,39 @@ def resolve_roots(cfg: dict) -> bool:
     return True
 
 
+def disk_health() -> list[dict]:
+    """Windows' own health flag per physical disk (no admin needed). [] where unavailable."""
+    if os.name != "nt":
+        return []
+    import subprocess
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command",
+                            "Get-PhysicalDisk | Select-Object FriendlyName,HealthStatus,OperationalStatus,Size | ConvertTo-Json"],
+                           capture_output=True, text=True, timeout=60)
+        d = json.loads(r.stdout or "[]")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    return d if isinstance(d, list) else [d]
+
+
+def cmd_health(a) -> int:
+    disks = disk_health()
+    if not disks:
+        out("disk health not available on this system"); return 0
+    bad = 0
+    for d in disks:
+        ok = str(d.get("HealthStatus")) in ("Healthy", "0")
+        bad += not ok
+        out(f"{'ok  ' if ok else 'WARN'} {d.get('FriendlyName')}  {d.get('HealthStatus')}  "
+            f"{(d.get('Size') or 0) / 1e12:.1f} TB")
+    return 1 if bad else 0
+
+
 def cmd_run(a) -> int:
     cfg = load_config(a.config)
     if not resolve_roots(cfg):
         return 0
+    cmd_health(a)
     sdir = Path(cfg["state_dir"])
     if not take_lock(sdir):
         return 0
@@ -588,7 +618,7 @@ def cmd_extract(a) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="bw.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
-    sp.add_parser("drives")
+    sp.add_parser("drives"); sp.add_parser("health")
     p = sp.add_parser("index"); p.add_argument("--root", required=True); p.add_argument("--db", required=True); p.add_argument("--exclude", action="append")
     p = sp.add_parser("stats"); p.add_argument("--db", required=True); p.add_argument("--depth", type=int, default=2); p.add_argument("--top", type=int, default=60)
     p = sp.add_parser("plan"); p.add_argument("--config", required=True)
@@ -612,7 +642,7 @@ def main(argv=None) -> int:
         cmd_plan(a, cfg)
         return 0
     return {"index": cmd_index, "stats": cmd_stats, "apply": cmd_apply, "undo": cmd_undo,
-            "verify": cmd_verify, "run": cmd_run, "dupes": cmd_dupes, "extract": cmd_extract}[a.cmd](a)
+            "verify": cmd_verify, "run": cmd_run, "dupes": cmd_dupes, "extract": cmd_extract, "health": cmd_health}[a.cmd](a)
 
 
 if __name__ == "__main__":
