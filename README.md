@@ -1,5 +1,7 @@
 # backupwright
 
+![Two hard drives with a teal arrow carrying a folder from one to the other](https://raw.githubusercontent.com/m4bwav/backupwright/main/.github/images/banner.jpg)
+
 A poor man's RAID for people with a big media library, a second big drive, and no wish to pay for cloud storage.
 
 You keep your files on one drive and a backup drive in a bay you switch on only for backups. backupwright keeps the two in step:
