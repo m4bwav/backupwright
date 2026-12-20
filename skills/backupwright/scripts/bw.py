@@ -10,6 +10,7 @@ Stdlib only. Subcommands:
   undo    --journal J        reverse the moves of an apply run (copies are left in place)
   verify  --db C [--sample N] re-hash files and report silent corruption
   dupes   --plan P [--min-mb N] EXTRA target files that duplicate another target file (read-only)
+  extract --plan P --to DIR [--dupes T] [--only A,B]  copy EXTRA (target-only) files out to DIR
   run     --config F         unattended: find drives by label, index, plan, apply, report
 
 Rules the engine keeps: never deletes, never overwrites a different file, copies
@@ -535,6 +536,55 @@ def cmd_dupes(a) -> int:
     return 0
 
 
+def cmd_extract(a) -> int:
+    """Copy EXTRA (target-only) files out to a folder so content that lives only on the
+    backup gets a second copy. Copies only; keeps one of each duplicate pair from `dupes`."""
+    plan = Path(a.plan)
+    dst_root, extra = None, []
+    only = [x.strip().strip("/") for x in (a.only or "").split(",") if x.strip()]
+    with open(plan, encoding="utf-8") as f:
+        for line in f:
+            c = line.rstrip("\n").split("\t")
+            if c[0] == "#dst":
+                dst_root = c[1]
+            elif c[0] == "EXTRA" and len(c) > 3 and (not only or under(c[2], only)):
+                extra.append((c[2], int(c[3])))
+    if not dst_root or not os.path.isdir(dst_root):
+        out(f"target root {dst_root} is not mounted"); return 2
+    skip: set[str] = set()
+    if a.dupes:
+        with open(a.dupes, encoding="utf-8") as f:
+            next(f, None)
+            for line in f:
+                rel, _, twin = line.rstrip("\n").split("\t")[:3]
+                if twin not in skip:
+                    skip.add(rel)
+    sdir = Path(a.state) if a.state else plan.parent
+    if not take_lock(sdir):
+        return 0
+    os.makedirs(long(a.to), exist_ok=True)
+    journal = sdir / ("extract-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".tsv")
+    n = b = fails = skipped = 0
+    with open(journal, "w", encoding="utf-8") as j:
+        j.write(f"#from\t{dst_root}\n#to\t{a.to}\n")
+        for rel, size in extra:
+            if rel in skip:
+                j.write(f"SKIPDUPE\t{rel}\n"); skipped += 1; continue
+            s, d = os.path.join(dst_root, rel), os.path.join(a.to, rel)
+            if os.path.exists(long(d)):
+                j.write(f"SKIPEXISTS\t{rel}\n"); continue
+            try:
+                copy_one(s, d)
+                j.write(f"COPY\t{rel}\n"); n += 1; b += size
+            except OSError as e:
+                j.write(f"FAIL\t{rel}\t{e}\n"); fails += 1
+            j.flush()
+            if n and n % 500 == 0:
+                out(f"  {n:,} copied ({b / 2**30:.1f} GiB)")
+    out(f"journal {journal}\n  COPY {n:,} ({b / 2**30:.1f} GiB)  SKIPDUPE {skipped:,}  FAIL {fails:,}")
+    return 1 if fails else 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="bw.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -546,6 +596,8 @@ def main(argv=None) -> int:
     p = sp.add_parser("undo"); p.add_argument("--journal", required=True)
     p = sp.add_parser("verify"); p.add_argument("--db", required=True); p.add_argument("--sample", type=int, default=2000)
     p = sp.add_parser("dupes"); p.add_argument("--plan", required=True); p.add_argument("--min-mb", type=float, default=1)
+    p = sp.add_parser("extract"); p.add_argument("--plan", required=True); p.add_argument("--to", required=True)
+    p.add_argument("--dupes"); p.add_argument("--only"); p.add_argument("--state")
     p = sp.add_parser("run"); p.add_argument("--config", required=True); p.add_argument("--dry", action="store_true")
     p.add_argument("--do"); p.add_argument("--limit-gb", type=float)
     a = ap.parse_args(argv)
@@ -560,7 +612,7 @@ def main(argv=None) -> int:
         cmd_plan(a, cfg)
         return 0
     return {"index": cmd_index, "stats": cmd_stats, "apply": cmd_apply, "undo": cmd_undo,
-            "verify": cmd_verify, "run": cmd_run, "dupes": cmd_dupes}[a.cmd](a)
+            "verify": cmd_verify, "run": cmd_run, "dupes": cmd_dupes, "extract": cmd_extract}[a.cmd](a)
 
 
 if __name__ == "__main__":

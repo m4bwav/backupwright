@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.1.3 - 2026-12-20
+- bw.py extract: copy EXTRA (target-only) files out to a folder so content that lives only on the backup gets a second copy; skips one of each duplicate pair from a dupes report; copies only, journaled, own --state lock.
+
 ## 0.1.2 - 2026-12-18
 - bw.py dupes: read-only report of EXTRA target files that duplicate another target file (size + quick hash), with the GiB they hold.
 
