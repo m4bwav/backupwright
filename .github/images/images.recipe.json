@@ -1,0 +1,11 @@
+{
+ "logo": {
+  "source": "backupwright_33.png",
+  "size": "512x512",
+  "favicon": "16/32/48 from logo",
+  "date": "2026-12-20",
+  "prompt": "flat vector app icon, two stacked hard drives joined by a curved arrow, teal and dark slate colors, simple shapes, thick outlines, centered on a plain dark background, no text, no letters",
+  "seed": 33,
+  "model": "Z-Image Turbo (z_image_turbo_bf16), qwen_3_4b, ae; 9 steps res_multistep cfg 1"
+ }
+}
