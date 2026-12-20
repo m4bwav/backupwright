@@ -47,6 +47,10 @@ are better organized than the source, and what to do with target-only files.
 8. Space on the target: `bw.py dupes --plan P [--min-mb N]` lists EXTRA files whose
    content (size + quick hash) also lives elsewhere on the target. Read-only; the
    user deletes what they choose.
+9. Content only on the target: `bw.py extract --plan P --to DIR [--dupes T] [--only A,B]
+   [--state S]` copies EXTRA files out (to a folder on the source drive) so they get
+   a second copy, keeping one of each duplicate pair. Copies only; only after the
+   user says yes, and not while another job is reading that drive.
 
 ## Organizing
 

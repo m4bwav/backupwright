@@ -52,6 +52,14 @@ def main():
     rep = Path(o.split()[1]).read_text()
     assert "Mine/twin.bin" in rep and "Mine/only.txt" not in rep, rep
     assert (dst / "Mine/twin.bin").exists(), "dupes never deletes"
+    out_dir = t / "fromtarget"
+    o = bw("extract", "--plan", (st / "last-plan.txt").read_text(), "--to", str(out_dir),
+           "--dupes", o.split()[1], "--state", str(t / "xstate"))
+    assert (out_dir / "Mine/only.txt").read_bytes() == b"target only", o
+    assert not (out_dir / "Mine/twin.bin").exists(), "duplicate skipped"
+    assert (dst / "Mine/only.txt").exists(), "extract never deletes"
+    o = bw("extract", "--plan", (st / "last-plan.txt").read_text(), "--to", str(out_dir), "--state", str(t / "xstate"))
+    assert "COPY 1 " in o and "FAIL 0" in o, o   # only twin.bin; only.txt already there
     j = sorted(st.glob("journal-*.tsv"))[-1]
     bw("undo", "--journal", str(j))
     assert (dst / "Old Place/book.m4b").exists(), "undo restores moves"
