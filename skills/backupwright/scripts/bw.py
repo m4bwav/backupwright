@@ -21,6 +21,7 @@ every action is written to a journal first.
 from __future__ import annotations
 
 import argparse
+import atexit
 import ctypes
 import fnmatch
 import hashlib
@@ -370,7 +371,17 @@ def take_lock(sdir: Path) -> bool:
         out(f"another bw.py (pid {held}) is working on {sdir}; nothing to do")
         return False
     lock.write_text(f"{os.getpid()} {datetime.now().isoformat(timespec='seconds')}\n")
+    atexit.register(release_lock, lock)
     return True
+
+
+def release_lock(lock: Path) -> None:
+    """Remove the lock at exit if this process still holds it, so a reused pid never blocks a later run."""
+    try:
+        if int(lock.read_text().split()[0]) == os.getpid():
+            lock.unlink()
+    except (OSError, ValueError, IndexError):
+        pass
 
 
 def cmd_apply(a, plan_path=None) -> int:

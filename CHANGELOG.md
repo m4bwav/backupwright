@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.1.6 - 2026-12-20
+- bw.py: a run removes its bw.lock when it exits, so a later process that reuses the pid never makes the scheduled task stand down.
+
 ## 0.1.5 - 2026-12-20
 - bw.py run: after the apply, moved files are renamed in the target catalog, so the verify pass checks them at their new paths (it reported every moved file as UNREADABLE) and the next index keeps their hashes instead of re-reading them.
 
