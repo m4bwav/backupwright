@@ -419,9 +419,23 @@ def cmd_apply(a, plan_path=None) -> int:
                 last_n = n
                 out(f"  {done['COPY'][0]:,} copied ({done['COPY'][1] / 2**30:.1f} GiB), {done['MOVE'][0]:,} moved")
     out(f"journal {journal}")
+    if getattr(a, "catalog", None) and done["MOVE"][0]:
+        catalog_moves(a.catalog, journal)
     for k, (c, b) in done.items():
         out(f"  {k:5} {c:9,} {b / 2**30:10.1f} GiB")
     return 1 if done["FAIL"][0] else 0
+
+
+def catalog_moves(db: str, journal: Path) -> None:
+    """Rename moved files' rows in the target catalog, so verify checks files where they now
+    are and the next index keeps their hashes instead of re-reading them."""
+    con = db_open(db)
+    for line in Path(journal).read_text(encoding="utf-8").splitlines():
+        p = line.split("\t")
+        if p[0] == "MOVE":
+            con.execute("DELETE FROM files WHERE rel=?", (p[2],))
+            con.execute("UPDATE files SET rel=? WHERE rel=?", (p[2], p[1]))
+    con.commit()
 
 
 def cmd_undo(a) -> int:
@@ -520,7 +534,8 @@ def cmd_run(a) -> int:
     plan = cmd_plan(a, cfg)
     if a.dry:
         return 0
-    rc = cmd_apply(ns(do=a.do or cfg.get("auto_do", "copy"), limit_gb=a.limit_gb), plan)
+    rc = cmd_apply(ns(do=a.do or cfg.get("auto_do", "copy"), limit_gb=a.limit_gb,
+                      catalog=str(sdir / "target.sqlite")), plan)
     if cfg.get("verify_sample"):
         cmd_verify(ns(db=str(sdir / "target.sqlite"), sample=cfg["verify_sample"]))
     return rc

@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.1.5 - 2026-12-20
+- bw.py run: after the apply, moved files are renamed in the target catalog, so the verify pass checks them at their new paths (it reported every moved file as UNREADABLE) and the next index keeps their hashes instead of re-reading them.
+
 ## 0.1.4 - 2026-12-20
 - bw.py health: Windows health flag per physical disk (no admin needed); `run` prints it before every mirror pass.
 
