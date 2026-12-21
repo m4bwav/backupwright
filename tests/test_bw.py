@@ -35,10 +35,11 @@ def main():
     w(dst / "Mine/only.txt", b"target only")                            # EXTRA
     w(dst / "Mine/twin.bin", (src / "Kept/x.bin").read_bytes())         # EXTRA duplicating Better/x.bin
     cfg = {"source": {"root": str(src)}, "target": {"root": str(dst)}, "state_dir": str(st),
-           "exclude": ["Skip"], "keep_target": ["Better"], "map": [["", ""]]}
+           "exclude": ["Skip"], "keep_target": ["Better"], "map": [["", ""]], "verify_sample": 100}
     cp = t / "c.json"
     cp.write_text(json.dumps(cfg))
     o = bw("run", "--config", str(cp), "--do", "copy,move")
+    assert "UNREADABLE" not in o, "run's verify must see moved files at their new paths: " + o
     assert (dst / "Books/new.epub").read_bytes() == b"new book", o
     assert (dst / "Audio Books/Standard Works/Author/book.m4b").exists(), o
     assert not (dst / "Old Place/book.m4b").exists(), o
