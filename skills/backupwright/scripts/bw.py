@@ -276,7 +276,7 @@ def cmd_plan(a, cfg=None) -> str:
             if t[0] == size:
                 rows.append(("OK", rel, dst, size, ""))
             else:
-                rows.append(("CHANGED", rel, dst, size, f"target size {t[1]}"))
+                rows.append(("CHANGED", rel, dst, size, f"target size {t[0]}"))
             continue
         pending_match.append((rel, dst, size))
     # second pass: find files that already exist elsewhere on the target

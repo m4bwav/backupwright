@@ -30,6 +30,8 @@ def main():
     w(src / "Audio Books/Standard Works/Author/book.m4b", big)          # exists elsewhere on target -> MOVE
     w(src / "Books/new.epub", b"new book")                              # missing -> COPY
     w(src / "Same/ok.txt", b"same")                                     # identical -> OK
+    w(src / "Diff/c.txt", b"newer text")                                # same path, other size -> CHANGED
+    w(dst / "Diff/c.txt", b"older")
     w(src / "Kept/x.bin", os.urandom(200_000))                          # target layout kept -> KEEP
     w(src / "Skip/junk.tmp", b"junk")                                   # excluded
     w(dst / "Old Place/book.m4b", big)
@@ -52,6 +54,8 @@ def main():
     plan = Path((st / "last-plan.txt").read_text()).read_text()
     for tag in ("MOVE\t", "COPY\t", "OK\t", "KEEP\t", "EXTRA\t"):
         assert tag in plan, tag
+    assert "Diff/c.txt\t10\ttarget size 5\n" in plan, "CHANGED names the target file's size"
+    assert (dst / "Diff/c.txt").read_bytes() == b"older", "never overwrites a file that differs"
     o = bw("dupes", "--plan", (st / "last-plan.txt").read_text(), "--min-mb", "0.1")
     rep = Path(o.split()[1]).read_text()
     assert "Mine/twin.bin" in rep and "Mine/only.txt" not in rep, rep
