@@ -1,6 +1,9 @@
 """End-to-end check of bw.py on a throwaway source/target pair. Run: python tests/test_bw.py"""
+import argparse
+import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -72,6 +75,30 @@ def main():
     os.utime(p, (m, m))                                         # bit rot keeps size and mtime
     o = bw("verify", "--db", str(st / "target.sqlite"))
     assert "CORRUPT?\tSame/ok.txt" in o, o
+    # verify that dies part-way keeps the files it already checked
+    spec = importlib.util.spec_from_file_location("bw_mod", BW)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    db, real, calls = str(st / "target.sqlite"), mod.full_hash, []
+    con = sqlite3.connect(db)
+    con.execute("UPDATE files SET verified=0")
+    con.commit(); con.close()
+
+    def dies_on_second(path):
+        calls.append(path)
+        if len(calls) == 2:
+            raise MemoryError
+        return real(path)
+    mod.full_hash = dies_on_second
+    try:
+        mod.cmd_verify(argparse.Namespace(db=db, sample=100))
+        raise AssertionError("the MemoryError must not be hidden")
+    except MemoryError:
+        pass
+    con = sqlite3.connect(db)
+    n = con.execute("SELECT COUNT(*) FROM files WHERE verified>0").fetchone()[0]
+    con.close()
+    assert n == 1, f"progress lost: {n} files saved"
     # a live process holding the lock blocks a second apply; a dead pid is taken over
     plans = sorted(st.glob("plan-*.tsv"))
     holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
