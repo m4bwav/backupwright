@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.1.8 - 2026-12-22
+- bw.py plan: a `CHANGED` row now shows the size of the target file; it printed the modification time as "target size".
+
 ## 0.1.7 - 2026-12-22
 - bw.py verify: saves its progress every 30 s and when it stops early, so a crash no longer discards the files already checked. Hashing reuses one 1 MiB buffer instead of allocating 8 MiB per read (a run died with MemoryError on a busy machine).
 
