@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.1.7 - 2026-12-22
+- bw.py verify: saves its progress every 30 s and when it stops early, so a crash no longer discards the files already checked. Hashing reuses one 1 MiB buffer instead of allocating 8 MiB per read (a run died with MemoryError on a busy machine).
+
 ## 0.1.6 - 2026-12-20
 - bw.py: a run removes its bw.lock when it exits, so a later process that reuses the pid never makes the scheduled task stand down.
 

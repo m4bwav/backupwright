@@ -116,9 +116,10 @@ def quick_hash(path: str, size: int) -> str:
 
 def full_hash(path: str) -> str:
     h = hashlib.blake2b(digest_size=20)
-    with open(long(path), "rb") as f:
-        while b := f.read(8 * CHUNK):
-            h.update(b)
+    buf = memoryview(bytearray(CHUNK))  # reused, so hours of hashing do not depend on fresh allocations
+    with open(long(path), "rb", buffering=0) as f:
+        while n := f.readinto(buf):
+            h.update(buf[:n])
     return h.hexdigest()
 
 
@@ -472,16 +473,21 @@ def cmd_verify(a) -> int:
     con = db_open(a.db)
     root = con.execute("SELECT v FROM meta WHERE k='root'").fetchone()[0]
     rows = con.execute("SELECT rel,size,fhash FROM files ORDER BY COALESCE(verified,0) LIMIT ?", (a.sample,)).fetchall()
-    bad = 0
-    for rel, size, fh in rows:
-        try:
-            h = full_hash(os.path.join(root, rel))
-        except OSError as e:
-            out(f"UNREADABLE\t{rel}\t{e}"); bad += 1; continue
-        if fh and fh != h:
-            out(f"CORRUPT?\t{rel}\t(stored {fh[:12]} now {h[:12]}; check the other copy)"); bad += 1
-        con.execute("UPDATE files SET fhash=?, verified=? WHERE rel=?", (h, int(time.time()), rel))
-    con.commit()
+    bad, saved = 0, time.monotonic()
+    try:
+        for rel, size, fh in rows:
+            try:
+                h = full_hash(os.path.join(root, rel))
+            except OSError as e:
+                out(f"UNREADABLE\t{rel}\t{e}"); bad += 1; continue
+            if fh and fh != h:
+                out(f"CORRUPT?\t{rel}\t(stored {fh[:12]} now {h[:12]}; check the other copy)"); bad += 1
+            con.execute("UPDATE files SET fhash=?, verified=? WHERE rel=?", (h, int(time.time()), rel))
+            if time.monotonic() - saved > 30:
+                con.commit()
+                saved = time.monotonic()
+    finally:
+        con.commit()  # a crash or Ctrl-C keeps what was already checked
     out(f"verified {len(rows):,} files, {bad} problems")
     return 1 if bad else 0
 
