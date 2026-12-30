@@ -8,5 +8,7 @@
   "map": [["", ""], ["Downloads/Audio Books", "Audio Books"], ["Downloads/Scratch", null]],
   "auto_do": "copy",
   "verify_sample": 2000,
+  "prove_sample": 2000,
+  "prove_gb": 200,
   "notes": "map: source prefix -> target prefix, longest wins, null = not backed up. keep_target: target areas whose layout wins."
 }

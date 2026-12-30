@@ -1,6 +1,6 @@
 ---
 name: backupwright
-description: Keep a cold mirror drive (a backup disk powered on only for backups, a "poor man's RAID") in step with a source tree on Windows, without cloud and without storing anything twice. bw.py catalogs both drives, plans copies plus same-drive moves so the backup follows the source layout, applies them journaled, undoes moves, and scrubs for bit rot. Use on 'back up my drive', 'sync the backup drive', 'what isn't backed up', 'reorganize the backup drive', 'find duplicates on the backup', 'check the backup for corruption', 'schedule the backup', 'refresh backupwright'. Not for cloud backup or for shelving new downloads (media-organizer).
+description: Keep a cold mirror drive (a backup disk powered on only for backups, a "poor man's RAID") in step with a source tree on Windows, without cloud and without storing anything twice. bw.py catalogs both drives, plans copies plus same-drive moves so the backup follows the source layout, applies them journaled, undoes moves, and scrubs for bit rot. Use on 'back up my drive', 'sync the backup drive', 'what isn't backed up', 'reorganize the backup drive', 'find duplicates on the backup', 'check the backup for corruption', 'is my backup any good', 'schedule the backup', 'refresh backupwright'. Not for cloud backup or for shelving new downloads (media-organizer).
 ---
 
 # backupwright
@@ -37,13 +37,18 @@ are better organized than the source, and what to do with target-only files.
    The source layout wins by default; put target areas that are better organized in
    `keep_target` and say why in the config's `notes`.
 4. `bw.py plan --config C`. Read the summary; spot-check `MOVE` and `CHANGED` rows.
-   `CHANGED` (same path, different size) is never overwritten: decide per file.
+   `CHANGED` (same path, other size or contents) is never overwritten: decide per file, or `apply --do update`
+   after the user's yes: it copies the source and keeps the old version as `name (old).ext`.
+   `CLASH` (two source files mapped to one place): only one is backed up, so change the map.
 5. `bw.py apply --plan P --do move` first (fast renames), then `--do copy`
    (hours; run in the background). `--limit-gb` caps one session.
 6. `bw.py verify --db state/target.sqlite --sample N` on each power-on: re-hashes the
    least recently checked files. A `CORRUPT?` line means restore that file from the other drive.
+   It never looks at the source. `bw.py prove --plan P` does: it reads both copies and names `STALE` and `DAMAGED`
+   pairs. `plan` trusts name and size, so say "backed up" only for what `prove` compared; run it with `--times` once
+   after the first plan. `DAMAGED`: open both files, keep the good one.
 7. Unattended: `bw.py run --config C` prints disk health (`bw.py health`), then does index, plan, apply (`auto_do`, default
-   copies only), verify sample. Schedule it with `scripts/install-task.ps1`.
+   copies only), verify and prove samples. Schedule it with `scripts/install-task.ps1`.
 8. Space on the target: `bw.py dupes --plan P [--min-mb N]` lists EXTRA files whose
    content (size + quick hash) also lives elsewhere on the target. Read-only; the
    user deletes what they choose.
