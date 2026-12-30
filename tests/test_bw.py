@@ -72,6 +72,8 @@ def test_prove():
     w(dst / "a.bin", b"abXd"); os.utime(dst / "a.bin", (T, T))
     o = bw("prove", "--plan", (st / "last-plan.txt").read_text())
     assert "DAMAGED\ta.bin" in o and "last check" in o, o
+    o = bw("verify", "--db", str(st / "target.sqlite"))
+    assert "CORRUPT?\ta.bin" in o, "prove keeps the hash of the good copy"
     r = subprocess.run([sys.executable, str(BW), "prove", "--plan", "x", "--sample", "0"], capture_output=True, text=True)
     assert r.returncode == 2 and "1 or more" in r.stderr
 
@@ -147,6 +149,63 @@ def test_prove_says_when_it_could_not():
     assert r.returncode == 2 and b"not mounted" in r.stdout, r
 
 
+def test_prove_order_limit_and_what_it_leaves_out():
+    """Smallest first, stop at the size limit, and no verdict on a file that changed since the index"""
+    T = 1_700_000_000
+    src, dst, st, cp = catalogued(Path(tempfile.mkdtemp()), {
+        "big": (b"B" * 3000, T + 900, b"b" * 3000, T), "small": (b"S" * 10, T + 900, b"s" * 10, T), "mid": (b"M" * 2000, T + 900, b"m" * 2000, T)})
+    bw("run", "--config", cp)
+    plan = (st / "last-plan.txt").read_text()
+    o = bw("prove", "--plan", plan, "--sample", "1")
+    assert "STALE\tsmall" in o and "compared 1 files" in o, o
+    o = bw("prove", "--plan", plan, "--limit-gb", "0.000001")     # about 1,000 bytes: the file that passes it is the last one
+    assert "STALE\tmid" in o and "compared 1 files" in o, o
+    os.utime(src / "big", (T + 5, T + 5))
+    o = bw("prove", "--plan", plan, "--times")
+    assert "compared 0 files" in o and "big" not in o, o
+
+
+def test_run_after_an_update():
+    """run says it by its exit code, and an update is no damage in the eyes of verify"""
+    T = 1_700_000_000
+    src, dst, st, cp = catalogued(Path(tempfile.mkdtemp()), {"a.bin": (b"new", T + 900, b"old", T)}, verify_sample=9, prove_sample=9)
+    r = subprocess.run([sys.executable, str(BW), "run", "--config", cp], capture_output=True, text=True)
+    assert r.returncode == 1 and "STALE\ta.bin" in r.stdout, r
+    r = subprocess.run([sys.executable, str(BW), "run", "--config", cp, "--do", "update"], capture_output=True, text=True)
+    assert r.returncode == 0 and "CORRUPT" not in r.stdout and (dst / "a (old).bin").read_bytes() == b"old", r
+
+
+def test_update_puts_the_old_file_back():
+    """The drive is full: the copy fails, and the backup is what it was"""
+    spec = importlib.util.spec_from_file_location("bw_full", BW)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    src, dst, st, cp = catalogued(Path(tempfile.mkdtemp()), {"a.txt": (b"longer", 9, b"old", 5)})
+    bw("run", "--config", cp)
+    real = mod.shutil.copyfile
+
+    def full(a, b):
+        raise OSError(28, "No space left on device")
+    mod.shutil.copyfile = full
+    try:
+        assert mod.main(["apply", "--plan", (st / "last-plan.txt").read_text(), "--do", "update"]) == 1
+    finally:
+        mod.shutil.copyfile = real
+        mod.release_lock(st / "bw.lock")
+    assert [(f.name, f.read_bytes()) for f in dst.iterdir()] == [("a.txt", b"old")]
+
+
+def test_a_proof_belongs_to_one_source():
+    """The map now sends another file of the same size and time to that place"""
+    src, dst, st, cp = catalogued(Path(tempfile.mkdtemp()), {
+        "A/x": (b"one", 900, None, 0), "B/x": (b"two", 900, None, 0), "x": (None, 0, b"one", 5)}, map=[["A", ""], ["B", None]], prove_sample=9)
+    assert "1 the same" in bw("run", "--config", cp) and "another file time" not in bw("run", "--config", cp)
+    c = json.loads(Path(cp).read_text())
+    Path(cp).write_text(json.dumps({**c, "map": [["B", ""], ["A", None]]}))
+    o = bw("run", "--config", cp)
+    assert "1 of the files above have the same size but another file time" in o and "STALE\tB/x\tx" in o, o
+
+
 def test_left_out():
     """Links are not followed; the index says so."""
     t = Path(tempfile.mkdtemp())
@@ -165,6 +224,10 @@ def main():
     test_two_sources_one_place()
     test_other_capitals()
     test_prove_says_when_it_could_not()
+    test_prove_order_limit_and_what_it_leaves_out()
+    test_run_after_an_update()
+    test_update_puts_the_old_file_back()
+    test_a_proof_belongs_to_one_source()
     test_left_out()
     t = Path(tempfile.mkdtemp())
     src, dst, st = t / "src", t / "dst", t / "state"
