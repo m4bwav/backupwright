@@ -99,6 +99,54 @@ def test_source_changes_during_copy():
     assert not list((t / "out").iterdir()), "neither the copy nor its .bwpart stays"
 
 
+def test_two_sources_one_place():
+    """Only one of them can be backed up: the plan says so, and update does not swap them on every run."""
+    src, dst, st, cp = catalogued(Path(tempfile.mkdtemp()), {
+        "A/x.txt": (b"from A", 5, None, 0), "Down/A/x.txt": (b"from Down", 9, None, 0),
+        "A/y.txt": (b"111", 5, b"111", 5), "Down/A/y.txt": (b"222", 9, None, 0)}, map=[["", ""], ["Down", ""]], prove_sample=9)
+    for _ in range(3):
+        o = bw("run", "--config", cp, "--do", "copy,move,update")
+        text = Path((st / "last-plan.txt").read_text()).read_text()
+        assert "CLASH\tDown/A/x.txt\tA/x.txt\t9\tsame place as A/x.txt" in text and "NOT BACKED UP: 2 source files" in o, o
+    assert sorted(p.name for p in dst.rglob("*.txt")) == ["x.txt", "y.txt"]
+    assert (dst / "A/x.txt").read_bytes() == b"from A" and (dst / "A/y.txt").read_bytes() == b"111"
+
+
+def test_other_capitals():
+    """Windows: a file of another size under other capitals holds the place. A move there never happens."""
+    if os.name != "nt":
+        return
+    src, dst, st, cp = catalogued(Path(tempfile.mkdtemp()), {
+        "Colour Of.pdf": (b"new edition", 9, None, 0), "Colour of.pdf": (None, 0, b"old", 5), "else/Colour Of.pdf": (None, 0, b"new edition", 9)})
+    bw("run", "--config", cp, "--do", "copy,move,update")
+    text = Path((st / "last-plan.txt").read_text()).read_text()
+    assert "CHANGED\tColour Of.pdf\tColour of.pdf" in text, text
+    assert (dst / "Colour of.pdf").read_bytes() == b"new edition" and (dst / "Colour of (old).pdf").read_bytes() == b"old"
+
+
+def test_prove_says_when_it_could_not():
+    """Nothing compared is not the same as nothing wrong; a name the log cannot show ends nothing."""
+    src, dst, st, cp = catalogued(Path(tempfile.mkdtemp()), {"\u65e5\u672c.txt": (b"new", 9_000, b"old", 5)})
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"} | {"PYTHONIOENCODING": "cp1252"}
+    run = lambda *a: subprocess.run([sys.executable, str(BW), *a], capture_output=True, env=env)
+    bw("run", "--config", cp)
+    plan = (st / "last-plan.txt").read_text()
+    r = run("prove", "--plan", plan)
+    assert r.returncode == 1 and b"STALE" in r.stdout and b"compared 1 files" in r.stdout, r
+    away = st.parent / "away"
+    w(away / "plan.tsv", Path(plan).read_bytes())
+    assert run("prove", "--plan", str(away / "plan.tsv")).returncode == 2 and not list(away.glob("*.sqlite")), "no catalog there"
+    assert run("prove", "--plan", str(st / "none.tsv")).returncode == 2
+    lock = st / "bw.lock"
+    lock.write_text(f"{os.getpid()} now")                        # this test is alive, so it holds the lock
+    r = run("prove", "--plan", plan)
+    assert r.returncode == 2 and b"another bw.py" in r.stdout, r
+    lock.unlink()
+    dst.rename(dst.with_name("gone"))
+    r = run("prove", "--plan", plan)
+    assert r.returncode == 2 and b"not mounted" in r.stdout, r
+
+
 def test_left_out():
     """Links are not followed; the index says so."""
     t = Path(tempfile.mkdtemp())
@@ -114,6 +162,9 @@ def test_left_out():
 def main():
     test_prove()
     test_source_changes_during_copy()
+    test_two_sources_one_place()
+    test_other_capitals()
+    test_prove_says_when_it_could_not()
     test_left_out()
     t = Path(tempfile.mkdtemp())
     src, dst, st = t / "src", t / "dst", t / "state"

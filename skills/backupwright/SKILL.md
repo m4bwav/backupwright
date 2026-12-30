@@ -39,6 +39,7 @@ are better organized than the source, and what to do with target-only files.
 4. `bw.py plan --config C`. Read the summary; spot-check `MOVE` and `CHANGED` rows.
    `CHANGED` (same path, other size or contents) is never overwritten: decide per file, or `apply --do update`
    after the user's yes: it copies the source and keeps the old version as `name (old).ext`.
+   `CLASH` (two source files mapped to one place): only one is backed up, so change the map.
 5. `bw.py apply --plan P --do move` first (fast renames), then `--do copy`
    (hours; run in the background). `--limit-gb` caps one session.
 6. `bw.py verify --db state/target.sqlite --sample N` on each power-on: re-hashes the

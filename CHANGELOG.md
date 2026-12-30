@@ -4,6 +4,9 @@
 - `bw.py prove`: reads the backup copy and its source and compares the contents. `plan` compares name and size only, and `verify` takes its first hash from the backup itself, so a stale or bad copy passed both for ever. Files whose time differs from the source come first, then ones never compared, then the longest ago. `STALE` pairs show as `CHANGED` in the next plan, a mismatch between files of the same time as `DAMAGED`; `apply` never touches a `DAMAGED` row. Config `prove_sample` and `prove_gb` add it to `run`.
 - `plan` says how many files have the same size but another file time.
 - `apply --do update` (never by default): replaces a `CHANGED` file and keeps the old version beside it as `name (old).ext`. `undo` does not reverse it.
+- `plan`: two source files that map to one place give a `CLASH` row and a warning; until now both counted as backed up. A file whose place holds a file of another size under other capitals is `CHANGED`; it was planned as a move that never happened.
+- A file name the console or the task's log cannot show no longer ends a run.
+- `prove` holds the same lock as `apply` and `run`, and exits 2 when it could compare nothing (no plan, no catalog, a drive missing).
 - A file that changes while it is copied is refused (`FAIL`, taken again by the next run). Until now only a change of size was noticed.
 - `index` counts the links, files and folders it could not take: `NOT INDEXED, so not backed up`.
 - `run` ends with exit 1 when `verify` or `prove` finds a problem.

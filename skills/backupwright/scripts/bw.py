@@ -279,6 +279,16 @@ def cmd_plan(a, cfg=None) -> str:
         unsure += abs(mtime - tfiles[dst][1]) > 2
         return ""
 
+    folded = {os.path.normcase(r): r for r in tfiles} if os.name == "nt" else {}  # Windows: other capitals, same file
+    placed: dict[str, str] = {}
+
+    def clash(rel, dst, size) -> bool:
+        """Two source files mapped to one place: only the first is backed up, and update must not swap them for ever."""
+        first = placed.setdefault(os.path.normcase(dst), rel)
+        if first != rel:
+            rows.append(("CLASH", rel, dst, size, f"same place as {first}"))
+        return first != rel
+
     claimed: set[str] = set()
     rows: list[tuple] = []
     pending_match: list[tuple] = []
@@ -292,11 +302,13 @@ def cmd_plan(a, cfg=None) -> str:
             continue
         t = tfiles.get(dst)
         if t is None:  # case-insensitive filesystem: try a case-folded hit
-            alt = next((r for r in by_name.get((dst.rsplit("/", 1)[-1].lower(), size), []) if r.lower() == dst.lower()), None)
+            alt = folded.get(os.path.normcase(dst)) or next((r for r in by_name.get((dst.rsplit("/", 1)[-1].lower(), size), []) if r.lower() == dst.lower()), None)
             if alt:
                 dst, t = alt, tfiles[alt]
         if t is not None:
             claimed.add(dst)
+            if clash(rel, dst, size):
+                continue
             if t[0] == size:
                 res = settled(rel, dst, size, mtime)
                 if res == "stale":
@@ -325,6 +337,8 @@ def cmd_plan(a, cfg=None) -> str:
             if sq:
                 tq = ensure_qhash(tcon, dst_root, cands[:8])
                 hit = next((c for c in cands[:8] if tq.get(c) == sq), None)
+        if not (hit and under(hit, cfg["keep_target"])) and clash(rel, dst, size):
+            continue
         if hit:
             claimed.add(hit)
             if under(hit, cfg["keep_target"]):
@@ -351,6 +365,8 @@ def cmd_plan(a, cfg=None) -> str:
     for _, s in extra:
         v[0] += 1; v[1] += s
     lines = [f"plan {plan}"] + [f"  {k:9} {c:9,} files {b / 2**30:10.1f} GiB" for k, (c, b) in sorted(summary.items())]
+    if "CLASH" in summary:
+        lines.append(f"  NOT BACKED UP: {summary['CLASH'][0]:,} source files map to a place another source file takes (CLASH rows): change the map")
     if unsure:
         lines.append(f"  {unsure:,} of the files above have the same size but another file time: bw.py prove --plan <this plan> --times compares them")
     out("\n".join(lines))
@@ -562,8 +578,13 @@ def cmd_prove(a, plan_path=None) -> int:
     """Read both copies of files the plan calls backed up. First those whose file time differs (smallest first),
     then never compared ones at random, then the longest ago. What it finds, the next plan shows."""
     plan_path = plan_path or a.plan
-    tcon = db_open(str(Path(plan_path).parent / "target.sqlite"))
-    scon = db_open(str(Path(plan_path).parent / "source.sqlite"))
+    sdir = Path(plan_path).parent
+    missing = [str(p) for p in (Path(plan_path), sdir / "source.sqlite", sdir / "target.sqlite") if not p.is_file()]
+    if missing:
+        out(f"nothing compared: {', '.join(missing)} not found (a plan stays in its state folder)"); return 2
+    if not take_lock(sdir):
+        return 2
+    tcon, scon = db_open(str(sdir / "target.sqlite")), db_open(str(sdir / "source.sqlite"))
     proof = {r[0]: r[1:] for r in tcon.execute("SELECT dst,src,size,smtime,tmtime,at FROM proof")}
     stime = dict(scon.execute("SELECT rel,mtime FROM files"))
     ttime = dict(tcon.execute("SELECT rel,mtime FROM files"))
@@ -586,6 +607,8 @@ def cmd_prove(a, plan_path=None) -> int:
                 else:
                     key = (1, random.random()) if not at else (2, at)
                 todo.append((key, p[1], p[2], size, sm, tm))
+    if not os.path.isdir(src_root) or not os.path.isdir(dst_root):
+        out(f"nothing compared: source {src_root or '?'} or target {dst_root or '?'} is not mounted"); return 2
     todo.sort()
     limit = (a.limit_gb or 0) * 2**30
     n = same = bad = read = 0
@@ -814,6 +837,8 @@ def main(argv=None) -> int:
     p = sp.add_parser("run"); p.add_argument("--config", required=True); p.add_argument("--dry", action="store_true")
     p.add_argument("--do"); p.add_argument("--limit-gb", type=float)
     a = ap.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):  # a file name the console or the task's log cannot show must not end the run
+        sys.stdout.reconfigure(errors="backslashreplace")
     if a.cmd == "drives":
         for v in volumes():
             out(f"{v['letter']}  {v['label']:<20} {v['serial']}  {v['fs']:<6} {v['free_gb']:>6}/{v['total_gb']} GiB free")
