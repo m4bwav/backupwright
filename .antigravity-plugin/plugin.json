@@ -1,0 +1,10 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "backupwright",
+  "description": "Keeps a cold mirror drive in step with a source tree on Windows with no cloud: a stdlib script catalogs both drives, moves files already on the backup into the source layout instead of copying them twice, copies the rest journaled, undoes moves, and scrubs for bit rot. Runs unattended from Task Scheduler. Evergreen.",
+  "author": {
+    "name": "Mark Rogers"
+  },
+  "repository": "https://github.com/m4bwav/backupwright",
+  "license": "MIT"
+}

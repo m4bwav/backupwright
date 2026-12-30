@@ -44,3 +44,7 @@ Start from `skills/backupwright/references/config.example.json`. Keep your confi
 Install it as an agent plugin to get the skill, which handles the parts that need judgment: the folder map, which backup areas to keep, and what to do about duplicates.
 
 Windows, Python 3.10+, no packages. MIT.
+
+## Install
+
+Google Antigravity: `agy plugin install https://github.com/m4bwav/backupwright`.
