@@ -637,7 +637,7 @@ def cmd_prove(a, plan_path=None) -> int:
                 elif old and old[0] and old[0] != ht:
                     res = "damaged"; why = "the backup copy is not what it was at its last check"
                 elif abs(sm - tm) <= 2:
-                    res = "damaged"; why = "same file time, so one of the two is damaged" + ("; the backup is as it was at its last check" if old and old[0] else "")
+                    res = "damaged"; why = "same file time: one of the two is damaged, or was rewritten within two seconds" + ("; the backup is as it was at its last check" if old and old[0] else "")
                 else:
                     res = "stale"; why = f"the {'source' if sm > tm else 'backup'} is newer"
                 if res != "same":

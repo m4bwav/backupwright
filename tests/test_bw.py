@@ -117,11 +117,11 @@ def test_other_capitals():
     if os.name != "nt":
         return
     src, dst, st, cp = catalogued(Path(tempfile.mkdtemp()), {
-        "Colour Of.pdf": (b"new edition", 9, None, 0), "Colour of.pdf": (None, 0, b"old", 5), "else/Colour Of.pdf": (None, 0, b"new edition", 9)})
+        "Read Me.bin": (b"new edition", 9, None, 0), "Read me.bin": (None, 0, b"old", 5), "else/Read Me.bin": (None, 0, b"new edition", 9)})
     bw("run", "--config", cp, "--do", "copy,move,update")
     text = Path((st / "last-plan.txt").read_text()).read_text()
-    assert "CHANGED\tColour Of.pdf\tColour of.pdf" in text, text
-    assert (dst / "Colour of.pdf").read_bytes() == b"new edition" and (dst / "Colour of (old).pdf").read_bytes() == b"old"
+    assert "CHANGED\tRead Me.bin\tRead me.bin" in text, text
+    assert (dst / "Read me.bin").read_bytes() == b"new edition" and (dst / "Read me (old).bin").read_bytes() == b"old"
 
 
 def test_prove_says_when_it_could_not():
