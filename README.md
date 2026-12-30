@@ -34,9 +34,10 @@ Commands (`bw.py <command> --help` for options):
 | `apply` | carry out a plan, journaled |
 | `undo` | reverse the moves of an apply run |
 | `verify` | re-hash a sample and report silent corruption |
+| `prove` | read a sample on both drives and compare: finds stale and damaged copies |
 | `dupes` | list target-only files that duplicate another target file (read-only) |
 | `extract` | copy target-only files out to a folder so they get a second copy |
-| `run` | the unattended pass: health, index, plan, apply, verify |
+| `run` | the unattended pass: health, index, plan, apply, verify, prove |
 
 Start from `skills/backupwright/references/config.example.json`. Keep your config outside this repo.
 

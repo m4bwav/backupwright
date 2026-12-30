@@ -23,7 +23,98 @@ def bw(*args):
     return r.stdout
 
 
+def catalogued(t: Path, files: dict, **cfg) -> tuple[Path, Path, Path, str]:
+    """Two trees from {name: (source bytes, source time, backup bytes, backup time)}; returns src, dst, state, config."""
+    src, dst, st = t / "src", t / "dst", t / "state"
+    src.mkdir(parents=True); dst.mkdir()
+    for name, (a, ta, b, tb) in files.items():
+        for root, data, at in ((src, a, ta), (dst, b, tb)):
+            if data is not None:
+                w(root / name, data)
+                os.utime(root / name, (at, at))
+    cp = t / "c.json"
+    cp.write_text(json.dumps({"source": {"root": str(src)}, "target": {"root": str(dst)}, "state_dir": str(st), "map": [["", ""]], **cfg}))
+    return src, dst, st, str(cp)
+
+
+def test_prove():
+    """Same name and size is not proof: a stale copy and a damaged one are found, planned and kept apart."""
+    T = 1_700_000_000
+    src, dst, st, cp = catalogued(Path(tempfile.mkdtemp()), {
+        "stale.opf": (b"new tag", T + 900, b"old tag", T), "touched.txt": (b"same", T + 900, b"same", T),
+        "rot.bin": (b"good", T, b"g0od", T), "fine.bin": (b"fine", T, b"fine", T), "empty": (b"", T + 900, b"", T),
+        "Keep/k.bin": (b"k" * 50, T, None, 0), "Shelf/k.bin": (None, 0, b"K" * 50, T)}, keep_target=["Shelf"])
+    o = bw("run", "--config", cp)
+    plan = (st / "last-plan.txt").read_text()
+    assert "3 of the files above have the same size but another file time" in o, o
+    assert "CHANGED" not in o and "DAMAGED" not in o, "nothing compared yet"
+    o = bw("prove", "--plan", plan, "--times")
+    assert "STALE\tstale.opf\tstale.opf\tthe source is newer" in o and "compared 3 files" in o and "2 the same" in o, o
+    o = bw("prove", "--plan", plan)
+    assert "DAMAGED\trot.bin" in o and "DAMAGED\tKeep/k.bin\tShelf/k.bin" in o, o
+    o = bw("run", "--config", cp)                               # default --do: finds, changes nothing
+    plan = Path((st / "last-plan.txt").read_text())
+    text = plan.read_text()
+    assert "CHANGED\tstale.opf" in text and "DAMAGED\trot.bin" in text and "DAMAGED\tKeep/k.bin" in text, text
+    assert "OK\ttouched.txt" in text and "another file time" not in o, o
+    assert (dst / "stale.opf").read_bytes() == b"old tag"
+    w(dst / "stale (old).opf", b"taken")
+    o = bw("run", "--config", cp, "--do", "copy,update")
+    assert (dst / "stale.opf").read_bytes() == b"new tag" and (dst / "stale (old 2).opf").read_bytes() == b"old tag", o
+    assert (dst / "stale (old).opf").read_bytes() == b"taken" and (dst / "rot.bin").read_bytes() == b"g0od", "damage is never copied"
+    o = bw("run", "--config", cp)
+    assert "CHANGED" not in o, o
+    w(src / "touched.txt", b"SAME")                              # a new date: the old proof no longer counts
+    assert "1 of the files above" in bw("run", "--config", cp)
+    # a copy that rotted since its last check is told from a stale one, although the times differ too
+    src, dst, st, cp = catalogued(Path(tempfile.mkdtemp()), {"a.bin": (b"abcd", T + 900, b"abcd", T)}, verify_sample=9)
+    bw("run", "--config", cp)
+    w(dst / "a.bin", b"abXd"); os.utime(dst / "a.bin", (T, T))
+    o = bw("prove", "--plan", (st / "last-plan.txt").read_text())
+    assert "DAMAGED\ta.bin" in o and "last check" in o, o
+    r = subprocess.run([sys.executable, str(BW), "prove", "--plan", "x", "--sample", "0"], capture_output=True, text=True)
+    assert r.returncode == 2 and "1 or more" in r.stderr
+
+
+def test_source_changes_during_copy():
+    """A file that changes while it is copied is a mix of two versions: it must not reach its final name."""
+    spec = importlib.util.spec_from_file_location("bw_copy", BW)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    t = Path(tempfile.mkdtemp())
+    real = mod.shutil.copyfile
+
+    def busy(s, d):                                              # same length, new contents: the size check is blind to it
+        real(s, d)
+        w(t / "db.bin", b"BBBB"); os.utime(t / "db.bin", (5, 5))
+    w(t / "db.bin", b"AAAA")
+    mod.shutil.copyfile = busy
+    try:
+        mod.copy_one(str(t / "db.bin"), str(t / "out" / "db.bin"))
+        raise AssertionError("the change went unnoticed")
+    except OSError as e:
+        assert "changed during the copy" in str(e), e
+    finally:
+        mod.shutil.copyfile = real
+    assert not list((t / "out").iterdir()), "neither the copy nor its .bwpart stays"
+
+
+def test_left_out():
+    """Links are not followed; the index says so."""
+    t = Path(tempfile.mkdtemp())
+    w(t / "a" / "f.txt", b"x")
+    try:
+        os.symlink(t / "a" / "f.txt", t / "a" / "l.txt")
+    except OSError:
+        return                                                   # Windows without the right to make links
+    o = bw("index", "--root", str(t / "a"), "--db", str(t / "s.sqlite"))
+    assert "NOT INDEXED, so not backed up: 1: link l.txt" in o, o
+
+
 def main():
+    test_prove()
+    test_source_changes_during_copy()
+    test_left_out()
     t = Path(tempfile.mkdtemp())
     src, dst, st = t / "src", t / "dst", t / "state"
     big = os.urandom(300_000)

@@ -7,9 +7,10 @@ Stdlib only. Subcommands:
   index   --root R --db C    catalog a tree (incremental: unchanged files keep their hashes)
   stats   --db C [--depth N] sizes and counts per folder
   plan    --config F         compare source and target catalogs through the folder map
-  apply   --plan P [--do copy,move] [--limit-gb N]   carry out a plan, journaled
+  apply   --plan P [--do copy,move,update] [--limit-gb N]   carry out a plan, journaled
   undo    --journal J        reverse the moves of an apply run (copies are left in place)
   verify  --db C [--sample N] re-hash files and report silent corruption
+  prove   --plan P [--sample N] [--limit-gb N] [--times]   read backup and source, compare the contents
   dupes   --plan P [--min-mb N] EXTRA target files that duplicate another target file (read-only)
   extract --plan P --to DIR [--dupes T] [--only A,B]  copy EXTRA (target-only) files out to DIR
   run     --config F         unattended: find drives by label, index, plan, apply, report
@@ -27,10 +28,12 @@ import fnmatch
 import hashlib
 import json
 import os
+import random
 import shutil
 import sqlite3
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -87,6 +90,7 @@ def find_volume(label: str | None, serial: str | None) -> str | None:
 # ---------------------------------------------------------------- catalog
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS proof(dst TEXT PRIMARY KEY, src TEXT, size INT, smtime INT, tmtime INT, res TEXT, at INT);
 CREATE TABLE IF NOT EXISTS files(
   rel TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, qhash TEXT, fhash TEXT,
   seen INTEGER, verified INTEGER);
@@ -123,7 +127,9 @@ def full_hash(path: str) -> str:
     return h.hexdigest()
 
 
-def walk(root: str, excludes: list[str]):
+def walk(root: str, excludes: list[str], left_out: list[str] | None = None):
+    """Yield (rel, size, mtime). Names that cannot be read, and links, go to left_out."""
+    left_out = [] if left_out is None else left_out
     stack = [""]
     while stack:
         rel = stack.pop()
@@ -132,6 +138,7 @@ def walk(root: str, excludes: list[str]):
             it = os.scandir(long(full))
         except OSError as e:
             out(f"  skip {full}: {e.strerror}")
+            left_out.append(f"folder {rel or root}")
             continue
         with it:
             for e in it:
@@ -144,8 +151,10 @@ def walk(root: str, excludes: list[str]):
                     elif e.is_file(follow_symlinks=False):
                         st = e.stat(follow_symlinks=False)
                         yield r, st.st_size, st.st_mtime_ns // 1_000_000_000
-                except OSError:
-                    continue
+                    else:
+                        left_out.append(f"link {r}")
+                except OSError as x:
+                    left_out.append(f"unreadable {r}: {x.strerror}")
 
 
 DEFAULT_EXCLUDES = ["$RECYCLE.BIN", "System Volume Information", "*" + TMP_SUFFIX, ".backupwright",
@@ -160,7 +169,8 @@ def cmd_index(a) -> int:
     total = 0
     t0 = time.time()
     cur = con.cursor()
-    for rel, size, mtime in walk(a.root, DEFAULT_EXCLUDES + (a.exclude or [])):
+    left_out: list[str] = []
+    for rel, size, mtime in walk(a.root, DEFAULT_EXCLUDES + (a.exclude or []), left_out):
         n += 1
         total += size
         row = cur.execute("SELECT size,mtime FROM files WHERE rel=?", (rel,)).fetchone()
@@ -178,6 +188,8 @@ def cmd_index(a) -> int:
     con.execute("INSERT OR REPLACE INTO meta VALUES('indexed',?)", (datetime.now().isoformat(timespec="seconds"),))
     con.commit()
     out(f"indexed {a.root}: {n:,} files, {total / 2**40:.2f} TiB, {changed:,} new/changed, {gone:,} gone")
+    if left_out:
+        out(f"NOT INDEXED, so not backed up: {len(left_out):,}: " + "; ".join(left_out[:5]) + ("; ..." if len(left_out) > 5 else ""))
     return 0
 
 
@@ -255,6 +267,18 @@ def cmd_plan(a, cfg=None) -> str:
     for rel, (size, _) in tfiles.items():
         by_size.setdefault(size, []).append(rel)
         by_name.setdefault((rel.rsplit("/", 1)[-1].lower(), size), []).append(rel)
+    proof = {d: tuple(v) for d, *v in tcon.execute("SELECT dst,src,size,smtime,tmtime,res FROM proof")}
+    unsure = 0  # same size, other file time, contents never compared
+
+    def settled(rel, dst, size, mtime) -> str:
+        """What prove found for this pair, as long as neither file has a new date or size."""
+        nonlocal unsure
+        known = proof.get(dst)
+        if known and known[:4] == (rel, size, mtime, tfiles[dst][1]):
+            return known[4]
+        unsure += abs(mtime - tfiles[dst][1]) > 2
+        return ""
+
     claimed: set[str] = set()
     rows: list[tuple] = []
     pending_match: list[tuple] = []
@@ -274,14 +298,20 @@ def cmd_plan(a, cfg=None) -> str:
         if t is not None:
             claimed.add(dst)
             if t[0] == size:
-                rows.append(("OK", rel, dst, size, ""))
+                res = settled(rel, dst, size, mtime)
+                if res == "stale":
+                    rows.append(("CHANGED", rel, dst, size, "same size, other contents"))
+                elif res == "damaged":
+                    rows.append(("DAMAGED", rel, dst, size, "same size and time, other contents"))
+                else:
+                    rows.append(("OK", rel, dst, size, ""))
             else:
                 rows.append(("CHANGED", rel, dst, size, f"target size {t[0]}"))
             continue
-        pending_match.append((rel, dst, size))
+        pending_match.append((rel, dst, size, mtime))
     # second pass: find files that already exist elsewhere on the target
     hashed = 0
-    for rel, dst, size in pending_match:
+    for rel, dst, size, mtime in pending_match:
         hit = None
         named = [c for c in by_name.get((rel.rsplit("/", 1)[-1].lower(), size), []) if c not in claimed]
         if named:  # same name and size: trusted; verify scrubs content later
@@ -298,7 +328,8 @@ def cmd_plan(a, cfg=None) -> str:
         if hit:
             claimed.add(hit)
             if under(hit, cfg["keep_target"]):
-                rows.append(("KEEP", rel, hit, size, "target layout kept"))
+                res = settled(rel, hit, size, mtime)
+                rows.append(("DAMAGED" if res == "damaged" else "CHANGED" if res == "stale" else "KEEP", rel, hit, size, "target layout kept"))
             else:
                 rows.append(("MOVE", rel, hit, size, dst))
         else:
@@ -320,6 +351,8 @@ def cmd_plan(a, cfg=None) -> str:
     for _, s in extra:
         v[0] += 1; v[1] += s
     lines = [f"plan {plan}"] + [f"  {k:9} {c:9,} files {b / 2**30:10.1f} GiB" for k, (c, b) in sorted(summary.items())]
+    if unsure:
+        lines.append(f"  {unsure:,} of the files above have the same size but another file time: bw.py prove --plan <this plan> --times compares them")
     out("\n".join(lines))
     (sdir / "last-plan.txt").write_text(str(plan), encoding="utf-8")
     return str(plan)
@@ -330,12 +363,28 @@ def cmd_plan(a, cfg=None) -> str:
 def copy_one(src: str, dst: str) -> None:
     os.makedirs(long(os.path.dirname(dst)), exist_ok=True)
     tmp = dst + TMP_SUFFIX
+    before = os.stat(long(src))
     shutil.copyfile(long(src), long(tmp))
     shutil.copystat(long(src), long(tmp))
-    if os.path.getsize(long(tmp)) != os.path.getsize(long(src)):
+    after = os.stat(long(src))
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        os.remove(long(tmp))
+        raise OSError("source changed during the copy; the next run takes it again")
+    if os.path.getsize(long(tmp)) != after.st_size:
         os.remove(long(tmp))
         raise OSError("size mismatch after copy")
     os.rename(long(tmp), long(dst))
+
+
+def old_name(path: str) -> str:
+    """A free name beside path for the version that is replaced: name (old).ext, name (old 2).ext, ..."""
+    base, ext = os.path.splitext(path)
+    n = 1
+    while True:
+        p = f"{base} (old{'' if n == 1 else f' {n}'}){ext}"
+        if not os.path.lexists(long(p)):
+            return p
+        n += 1
 
 
 def pid_alive(pid: int) -> bool:
@@ -394,7 +443,7 @@ def cmd_apply(a, plan_path=None) -> int:
     src_root = dst_root = None
     sdir = Path(plan_path).parent
     journal = sdir / ("journal-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".tsv")
-    done = {"COPY": [0, 0], "MOVE": [0, 0], "FAIL": [0, 0]}
+    done = {"COPY": [0, 0], "MOVE": [0, 0], "UPDATE": [0, 0], "FAIL": [0, 0]}
     moved = last_n = 0
     with open(plan_path, encoding="utf-8") as f, open(journal, "w", encoding="utf-8") as j:
         for line in f:
@@ -425,13 +474,30 @@ def cmd_apply(a, plan_path=None) -> int:
                     j.write(f"MOVE\t{p[2]}\t{p[4]}\n"); done["MOVE"][0] += 1; done["MOVE"][1] += int(p[3])
                 except OSError as e:
                     j.write(f"FAIL\t{p[2]}\t{p[4]}\t{e}\n"); done["FAIL"][0] += 1
+            elif act == "CHANGED" and "update" in do:
+                if limit and moved >= limit:
+                    continue
+                s, d, size = os.path.join(src_root, p[1]), os.path.join(dst_root, p[2]), int(p[3])
+                try:
+                    os.stat(long(s))
+                    kept = old_name(d)
+                    os.rename(long(d), long(kept))
+                    try:
+                        copy_one(s, d)
+                    except OSError:
+                        os.rename(long(kept), long(d))
+                        raise
+                    j.write(f"MOVE\t{p[2]}\t{os.path.relpath(kept, dst_root).replace(os.sep, '/')}\nCOPY\t{p[1]}\t{p[2]}\n")
+                    done["UPDATE"][0] += 1; done["UPDATE"][1] += size; moved += size
+                except OSError as e:
+                    j.write(f"FAIL\t{p[1]}\t{p[2]}\t{e}\n"); done["FAIL"][0] += 1
             j.flush()
             n = done["COPY"][0] + done["MOVE"][0]
             if n and n % 500 == 0 and n != last_n:
                 last_n = n
                 out(f"  {done['COPY'][0]:,} copied ({done['COPY'][1] / 2**30:.1f} GiB), {done['MOVE'][0]:,} moved")
     out(f"journal {journal}")
-    if getattr(a, "catalog", None) and done["MOVE"][0]:
+    if getattr(a, "catalog", None) and done["MOVE"][0] + done["UPDATE"][0]:
         catalog_moves(a.catalog, journal)
     for k, (c, b) in done.items():
         out(f"  {k:5} {c:9,} {b / 2**30:10.1f} GiB")
@@ -489,6 +555,80 @@ def cmd_verify(a) -> int:
     finally:
         con.commit()  # a crash or Ctrl-C keeps what was already checked
     out(f"verified {len(rows):,} files, {bad} problems")
+    return 1 if bad else 0
+
+
+def cmd_prove(a, plan_path=None) -> int:
+    """Read both copies of files the plan calls backed up. First those whose file time differs (smallest first),
+    then never compared ones at random, then the longest ago. What it finds, the next plan shows."""
+    plan_path = plan_path or a.plan
+    tcon = db_open(str(Path(plan_path).parent / "target.sqlite"))
+    scon = db_open(str(Path(plan_path).parent / "source.sqlite"))
+    proof = {r[0]: r[1:] for r in tcon.execute("SELECT dst,src,size,smtime,tmtime,at FROM proof")}
+    stime = dict(scon.execute("SELECT rel,mtime FROM files"))
+    ttime = dict(tcon.execute("SELECT rel,mtime FROM files"))
+    todo, src_root, dst_root = [], "", ""
+    with open(plan_path, encoding="utf-8") as f:
+        for line in f:
+            p = line.rstrip("\n").split("\t")
+            if p[0] == "#src":
+                src_root = p[1]
+            elif p[0] == "#dst":
+                dst_root = p[1]
+            elif p[0] in ("OK", "KEEP") and p[1] in stime and p[2] in ttime:
+                size, sm, tm = int(p[3]), stime[p[1]], ttime[p[2]]
+                last = proof.get(p[2])
+                at = last[4] if last and last[:4] == (p[1], size, sm, tm) else 0
+                if not at and abs(sm - tm) > 2:
+                    key = (0, size)
+                elif a.times:
+                    continue
+                else:
+                    key = (1, random.random()) if not at else (2, at)
+                todo.append((key, p[1], p[2], size, sm, tm))
+    todo.sort()
+    limit = (a.limit_gb or 0) * 2**30
+    n = same = bad = read = 0
+    saved = time.monotonic()
+    try:
+        with ThreadPoolExecutor(2) as two:  # one reader per drive
+            for _, rel, dst, size, sm, tm in todo[:a.sample]:
+                if limit and read >= limit:
+                    break
+                s, d = os.path.join(src_root, rel), os.path.join(dst_root, dst)
+                try:
+                    job = two.submit(full_hash, d)
+                    try:
+                        hs = full_hash(s)
+                    finally:
+                        ht = job.result()
+                    now = [(st.st_size, st.st_mtime_ns // 1_000_000_000) for st in (os.stat(long(s)), os.stat(long(d)))]
+                except OSError as e:
+                    out(f"UNREADABLE\t{rel}\t{e}"); bad += 1; continue
+                if now != [(size, sm), (size, tm)]:
+                    continue  # changed since the index; the next run sees it
+                n += 1; read += size
+                old = tcon.execute("SELECT fhash FROM files WHERE rel=?", (dst,)).fetchone()
+                if hs == ht:
+                    res = "same"; same += 1
+                elif old and old[0] and old[0] != ht:
+                    res = "damaged"; why = "the backup copy is not what it was at its last check"
+                elif abs(sm - tm) <= 2:
+                    res = "damaged"; why = "same file time, so one of the two is damaged" + ("; the backup is as it was at its last check" if old and old[0] else "")
+                else:
+                    res = "stale"; why = f"the {'source' if sm > tm else 'backup'} is newer"
+                if res != "same":
+                    bad += 1
+                    out(f"{res.upper()}\t{rel}\t{dst}\t{why}")
+                if res != "damaged":
+                    tcon.execute("UPDATE files SET fhash=?, verified=? WHERE rel=?", (ht, int(time.time()), dst))
+                tcon.execute("INSERT OR REPLACE INTO proof VALUES(?,?,?,?,?,?,?)", (dst, rel, size, sm, tm, res, int(time.time())))
+                if time.monotonic() - saved > 30:
+                    tcon.commit()
+                    saved = time.monotonic()
+    finally:
+        tcon.commit()
+    out(f"compared {n:,} files on both drives ({read / 2**30:.1f} GiB): {same:,} the same, {bad} problems; {max(0, len(todo) - n):,} not looked at")
     return 1 if bad else 0
 
 
@@ -554,7 +694,9 @@ def cmd_run(a) -> int:
     rc = cmd_apply(ns(do=a.do or cfg.get("auto_do", "copy"), limit_gb=a.limit_gb,
                       catalog=str(sdir / "target.sqlite")), plan)
     if cfg.get("verify_sample"):
-        cmd_verify(ns(db=str(sdir / "target.sqlite"), sample=cfg["verify_sample"]))
+        rc = cmd_verify(ns(db=str(sdir / "target.sqlite"), sample=cfg["verify_sample"])) or rc
+    if cfg.get("prove_sample"):
+        rc = cmd_prove(ns(sample=cfg["prove_sample"], limit_gb=cfg.get("prove_gb"), times=False), plan) or rc
     return rc
 
 def cmd_dupes(a) -> int:
@@ -647,6 +789,13 @@ def cmd_extract(a) -> int:
     return 1 if fails else 0
 
 
+def positive(v: str) -> int:
+    n = int(v)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return n
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="bw.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -657,6 +806,8 @@ def main(argv=None) -> int:
     p = sp.add_parser("apply"); p.add_argument("--plan", required=True); p.add_argument("--do"); p.add_argument("--limit-gb", type=float)
     p = sp.add_parser("undo"); p.add_argument("--journal", required=True)
     p = sp.add_parser("verify"); p.add_argument("--db", required=True); p.add_argument("--sample", type=int, default=2000)
+    p = sp.add_parser("prove"); p.add_argument("--plan", required=True); p.add_argument("--sample", type=positive, default=2000)
+    p.add_argument("--limit-gb", type=float); p.add_argument("--times", action="store_true", help="only files whose time differs from the source")
     p = sp.add_parser("dupes"); p.add_argument("--plan", required=True); p.add_argument("--min-mb", type=float, default=1)
     p = sp.add_parser("extract"); p.add_argument("--plan", required=True); p.add_argument("--to", required=True)
     p.add_argument("--dupes"); p.add_argument("--only"); p.add_argument("--state")
@@ -674,7 +825,7 @@ def main(argv=None) -> int:
         cmd_plan(a, cfg)
         return 0
     return {"index": cmd_index, "stats": cmd_stats, "apply": cmd_apply, "undo": cmd_undo,
-            "verify": cmd_verify, "run": cmd_run, "dupes": cmd_dupes, "extract": cmd_extract, "health": cmd_health}[a.cmd](a)
+            "verify": cmd_verify, "prove": cmd_prove, "run": cmd_run, "dupes": cmd_dupes, "extract": cmd_extract, "health": cmd_health}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,20 @@ Checked 2026-12-18. Next check due 2027-03-18 (Backblaze Q4/annual stats arrive 
 | HDD prices up ~46% since September 2026; new 20-32 TB CMR drives about $38-44/TB. | A second cold drive kept offsite is the cheapest 3-2-1 step (about $760-880 for 20 TB). |
 | No existing agent skill covers a Windows cold mirror (skills.sh/ClawHub backup skills are Linux, restic, cloud). | Build it. |
 
+## Does "backed up" hold? (2026-12-29)
+
+Preston (*Backup & Recovery*, 2007, Ch. 8) ranks the ways to verify a backup. Comparing its contents with the live files is the
+strongest, and the only one that sees a stale copy; Ch. 23 lists what a copy program has to survive when files change under it.
+Tested on a real mirror of 1.1 million files that had reported no problem for a week:
+
+- 124,599 files that `plan` called `OK` had another file time than their source. In a random sample of 1,500 with a newer
+  source, 150 (10%) had other contents at the same size, mostly small metadata files of an ebook manager, web pages and
+  old project files. `verify` had confirmed such copies, because it hashes the backup only.
+- The sample was compared by a separate script; `prove` was then run on 3,000 others and named 139.
+- Not checked: how often `DAMAGED` occurs on real drives.
+
+A mirror that is attached all the time can be reached by whatever damages the source. Power it on for the run only.
+
 ## 3-2-1 status
 
 The source drive plus one cold mirror in the same house is 2 of 3. Cheapest next step: a

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0 - 2026-12-29
+- `bw.py prove`: reads the backup copy and its source and compares the contents. `plan` compares name and size only, and `verify` takes its first hash from the backup itself, so a stale or bad copy passed both for ever. Files whose time differs from the source come first, then ones never compared, then the longest ago. `STALE` pairs show as `CHANGED` in the next plan, a mismatch between files of the same time as `DAMAGED`; `apply` never touches a `DAMAGED` row. Config `prove_sample` and `prove_gb` add it to `run`.
+- `plan` says how many files have the same size but another file time.
+- `apply --do update` (never by default): replaces a `CHANGED` file and keeps the old version beside it as `name (old).ext`. `undo` does not reverse it.
+- A file that changes while it is copied is refused (`FAIL`, taken again by the next run). Until now only a change of size was noticed.
+- `index` counts the links, files and folders it could not take: `NOT INDEXED, so not backed up`.
+- `run` ends with exit 1 when `verify` or `prove` finds a problem.
+- because: W. Curtis Preston, *Backup & Recovery* (O'Reilly, 2007), Ch. 2, 8 and 23; measured in RESEARCH.md
+
 ## 0.1.8 - 2026-12-22
 - bw.py plan: a `CHANGED` row now shows the size of the target file; it printed the modification time as "target size".
 
